@@ -56,6 +56,42 @@ int Filter::passFilter(Read* r) {
     return PASS_FILTER;
 }
 
+// F1: passFilter for a non-NULL read given as raw text; the caller guarantees the complexity filter is
+// off (the only part of passFilter that needs the Read object). Same statements in the same order.
+int Filter::passFilterRaw(const char* seqstr, const char* qualstr, int rlen) {
+    if(rlen==0) {
+        return FAIL_LENGTH;
+    }
+
+    int lowQualNum = 0;
+    int nBaseNum = 0;
+    int totalQual = 0;
+
+    if(mOptions->qualfilter.enabled || mOptions->lengthFilter.enabled) {
+        fastp_simd::countQualityMetrics(qualstr, seqstr, rlen,
+                                        mOptions->qualfilter.qualifiedQual,
+                                        lowQualNum, nBaseNum, totalQual);
+    }
+
+    if(mOptions->qualfilter.enabled) {
+        if(lowQualNum > (mOptions->qualfilter.unqualifiedPercentLimit * rlen / 100.0) )
+            return FAIL_QUALITY;
+        else if(mOptions->qualfilter.avgQualReq > 0 && (totalQual / rlen)<mOptions->qualfilter.avgQualReq)
+            return FAIL_QUALITY;
+        else if(nBaseNum > mOptions->qualfilter.nBaseLimit )
+            return FAIL_N_BASE;
+    }
+
+    if(mOptions->lengthFilter.enabled) {
+        if(rlen < mOptions->lengthFilter.requiredLength)
+            return FAIL_LENGTH;
+        if(mOptions->lengthFilter.maxLength > 0 && rlen > mOptions->lengthFilter.maxLength)
+            return FAIL_TOO_LONG;
+    }
+
+    return PASS_FILTER;
+}
+
 bool Filter::passLowComplexityFilter(Read* r) {
     int length = r->length();
     if(length <= 1)

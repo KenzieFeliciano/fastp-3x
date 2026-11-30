@@ -13,6 +13,7 @@ ReadPool::ReadPool(Options* opt){
     mIsFull = false;
     mProduced = 0;
     mConsumed = 0;
+    mLastList = 0;
 }
 
 ReadPool::~ReadPool() {
@@ -62,8 +63,11 @@ size_t ReadPool::size() {
 }
 
 Read* ReadPool::getOne() {
-    for(int t=0; t<mOptions->thread; t++) {
+    for(int k=0; k<mOptions->thread; k++) {
+        int t = mLastList + k;
+        if (t >= mOptions->thread) t -= mOptions->thread;
         if(mBufferLists[t]->canBeConsumed()) {
+            mLastList = t;
             Read* r = mBufferLists[t]->consume();
             mConsumed++;
             if((mConsumed & 0xFF) == 0)

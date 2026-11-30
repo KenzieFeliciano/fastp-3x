@@ -15,6 +15,7 @@ public:
     Filter(Options* opt);
     ~Filter();
     int passFilter(Read* r);
+    int passFilterRaw(const char* seqstr, const char* qualstr, int rlen);
     bool passLowComplexityFilter(Read* r);
     Read* trimAndCut(Read* r, int front, int tail, int& frontTrimmed);
     bool filterByIndex(Read* r);

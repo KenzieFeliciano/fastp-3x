@@ -4,6 +4,43 @@
 #include <memory.h>
 #include "nucleotidetree.h"
 #include "knownadapters.h"
+#include <thread>
+#include <atomic>
+#include <vector>
+#include <algorithm>
+
+// EV1 (F15): exact parallel adapter auto-detection. Every result equals the serial code's; see each function.
+static bool ev1Enabled() { return getenv("FASTP_DISABLE_EV1") == NULL; }
+
+// Runs f(t, lo, hi) on nthreads contiguous ranges of [0, n); range 0 runs on the calling thread.
+template <class F> static void ev1ParallelFor(int nthreads, long n, F f) {
+    nthreads = std::max(1, (int)std::min<long>(nthreads, std::max(1L, n)));
+    std::vector<std::thread> th;
+    for (int t = 1; t < nthreads; t++) th.emplace_back(f, t, n * t / nthreads, n * (t + 1) / nthreads);
+    f(0, 0L, n / nthreads);
+    for (auto& x : th) x.join();
+}
+
+// The body of the original per-adapter position scan: -1 if no position matches, else the mismatch count of the
+// first matching position (counted over the whole compared length, as the original loop does when it matches).
+static inline int ev1MatchAdapter(const char* rdata, int rlen, const char* adata, int alen) {
+    const int matchReq = 8;
+    const int allowOneMismatchForEach = 16;
+    for (int pos = 0; pos < rlen - matchReq; pos++) {
+        int cmplen = std::min(rlen - pos, alen);
+        int allowedMismatch = cmplen / allowOneMismatchForEach;
+        int mismatch = 0;
+        bool matched = true;
+        for (int i = 0; i < cmplen; i++) {
+            if (adata[i] != rdata[i + pos]) {
+                mismatch++;
+                if (mismatch > allowedMismatch) { matched = false; break; }
+            }
+        }
+        if (matched) return mismatch;
+    }
+    return -1;
+}
 
 Evaluator::Evaluator(Options* opt){
     mOptions = opt;
@@ -14,7 +51,7 @@ Evaluator::~Evaluator(){
 }
 
 bool Evaluator::isTwoColorSystem() {
-    FastqReader reader(mOptions->in1);
+    FastqReader reader(mOptions->in1, true, false, 0, true, true);   // F12: small first buffer
 
     Read* r = reader.read();
 
@@ -52,7 +89,7 @@ void Evaluator::evaluateSeqLen() {
 }
 
 int Evaluator::computeSeqLen(string filename) {
-    FastqReader reader(filename);
+    FastqReader reader(filename, true, false, 0, true, true);   // F12: small first buffer
 
     long records = 0;
     bool reachedEOF = false;
@@ -76,7 +113,7 @@ int Evaluator::computeSeqLen(string filename) {
 }
 
 void Evaluator::computeOverRepSeq(string filename, map<string, long>& hotseqs, int seqlen) {
-    FastqReader reader(filename);
+    FastqReader reader(filename, true, false, 0, true);
 
     map<string, long> seqCounts;
 
@@ -176,7 +213,7 @@ void Evaluator::evaluateOverRepSeqs() {
 }
 
 void Evaluator::evaluateReadNum(long& readNum) {
-    FastqReader reader(mOptions->in1);
+    FastqReader reader(mOptions->in1, true, false, 0, true);
 
     const long READ_LIMIT = 512*1024;
     const long BASE_LIMIT = 151 * 512*1024;
@@ -217,7 +254,7 @@ void Evaluator::evaluateReadNum(long& readNum) {
     }
 }
 
-string Evaluator::checkKnownAdapters(Read** reads, long num) {
+string Evaluator::checkKnownAdaptersOrig(Read** reads, long num) {
     map<string, string> knownAdapters = getKnownAdapter();
     map<string, int> possibleCounts;
     map<string, int> mismatches;
@@ -305,11 +342,105 @@ string Evaluator::checkKnownAdapters(Read** reads, long num) {
     return "";
 }
 
+// EV1: the serial loop's state (counts, curMaxCount, the skip rule, the 100k-read / 100M-base caps and the
+// 1000-hit stop) is replayed in the original read and adapter order. Only the (read, adapter) match results, which
+// do not depend on that state, are computed ahead, in parallel blocks of reads; results the replay skips are unused.
+string Evaluator::checkKnownAdapters(Read** reads, long num) {
+    if (!ev1Enabled())
+        return checkKnownAdaptersOrig(reads, num);
+    map<string, string> knownAdapters = getKnownAdapter();
+    std::vector<const string*> ad;
+    for (map<string, string>::iterator it = knownAdapters.begin(); it != knownAdapters.end(); it++) ad.push_back(&it->first);
+    const int NA = (int)ad.size();
+    const int MAX_CHECK_READS = 100000;
+    const int MAX_CHECK_BASES = MAX_CHECK_READS*1000;
+    const int MAX_HIT = 1000;
+    std::vector<int> possibleCounts(NA, 0), mismatches(NA, 0);
+    long checkedReads = 0;
+    long checkedBases = 0;
+    int curMaxCount = 0;
+    // Blocks start small and double up to 8192 reads, so the skip state below is established early.
+    // An adapter that the skip rule skips at some read stays skipped for every later read: curMaxCount never
+    // decreases and a skipped adapter's count no longer increases. Adapters skipped at a block's start are therefore
+    // not computed for that block (the replay never reads their results); this keeps EV1's total work close to the
+    // serial code's.
+    long BLK = 256;
+    std::vector<short> res;
+    std::vector<int> act;
+    bool stop = false;
+    for (long b0 = 0; b0 < num && !stop; b0 += BLK, BLK = std::min(BLK * 2, 8192L)) {
+        const long b1 = std::min(num, b0 + BLK);
+        const long c1 = std::min(b1, (long)MAX_CHECK_READS);   // reads at index >= 100000 are never matched
+        res.assign((size_t)(b1 - b0) * NA, -1);
+        act.clear();
+        for (int a = 0; a < NA; a++)
+            if (!(curMaxCount > 20 && possibleCounts[a] < curMaxCount/10)) act.push_back(a);
+        if (c1 > b0 && !act.empty())
+            ev1ParallelFor(mOptions ? mOptions->thread : 1, c1 - b0, [&](int, long lo, long hi) {
+                for (long k = lo; k < hi; k++) {
+                    Read* r = reads[b0 + k];
+                    const char* rdata = r->mSeq->c_str();
+                    const int rlen = r->length();
+                    short* out = &res[(size_t)k * NA];
+                    for (size_t q = 0; q < act.size(); q++) {
+                        const int a = act[q];
+                        const int alen = (int)ad[a]->length();
+                        if (alen >= rlen) continue;
+                        out[a] = (short)ev1MatchAdapter(rdata, rlen, ad[a]->c_str(), alen);
+                    }
+                }
+            });
+        for (long i = b0; i < b1; i++) {
+            Read* r = reads[i];
+            int rlen = r->length();
+            checkedReads++;
+            checkedBases += rlen;
+            if (checkedReads > MAX_CHECK_READS || checkedBases > MAX_CHECK_BASES) { stop = true; break; }
+            if (curMaxCount > MAX_HIT) { stop = true; break; }
+            const short* m = &res[(size_t)(i - b0) * NA];
+            for (int a = 0; a < NA; a++) {
+                if ((int)ad[a]->length() >= rlen)
+                    continue;
+                if (curMaxCount > 20 && possibleCounts[a] < curMaxCount/10)
+                    continue;
+                // (a is active here, so it was active at the block start and its result was computed)
+                if (m[a] >= 0) {
+                    possibleCounts[a]++;
+                    if (curMaxCount < possibleCounts[a])
+                        curMaxCount = possibleCounts[a];
+                    mismatches[a] += m[a];
+                }
+            }
+        }
+    }
+    string adapter = "";
+    int maxCount = 0;
+    int mm = 0;   // mismatches[""] is 0 in the original when no adapter was counted
+    for (int a = 0; a < NA; a++) {
+        if (possibleCounts[a] > maxCount) { adapter = *ad[a]; maxCount = possibleCounts[a]; mm = mismatches[a]; }
+    }
+    if (getenv("FASTP_EV1_CHECK")) {
+        string ref = checkKnownAdaptersOrig(reads, num);
+        string mine = (maxCount > checkedReads/50 || (maxCount > checkedReads/200 && mm < checkedReads)) ? adapter : "";
+        if (ref != mine) error_exit("EV1 check: known-adapter result differs from the original (" + ref + " vs " + mine + ")");
+        cerr << "EV1 check: known-adapter result equal (" << (ref.empty() ? string("none") : ref) << ", checkedReads " << checkedReads << ")" << endl;
+        return ref;   // the original already printed its lines
+    }
+    if(maxCount > checkedReads/50 || (maxCount > checkedReads/200 && mm < checkedReads)) {
+        cerr << knownAdapters[adapter] << endl;
+        cerr << adapter << endl;
+        return adapter;
+    }
+    return "";
+}
+
 string Evaluator::evalAdapterAndReadNum(long& readNum, bool isR2) {
     string filename = mOptions->in1;
     if(isR2)
         filename = mOptions->in2;
-    FastqReader reader(filename);
+    // EV1: the reader is deleted after its last use below, so its inflate thread never overlaps the parallel phases
+    FastqReader* readerPtr = new FastqReader(filename, true, false, 0, true);
+    FastqReader& reader = *readerPtr;
     // stat up to 256K reads
     const long READ_LIMIT = 256*1024;
     const long BASE_LIMIT = 151 * READ_LIMIT;
@@ -352,6 +483,7 @@ string Evaluator::evalAdapterAndReadNum(long& readNum, bool isR2) {
         // increase it by 1% since the evaluation is usually a bit lower due to bad quality causes lower compression rate
         readNum = (long) (bytesTotal*1.01 / bytesPerRead);
     }
+    delete readerPtr;
 
     // we need at least 10000 valid records to evaluate
     if(records < 10000) {
@@ -381,6 +513,22 @@ string Evaluator::evalAdapterAndReadNum(long& readNum, bool isR2) {
     int size = 1 << (keylen*2 );
     unsigned int* counts = new unsigned int[size];
     memset(counts, 0, sizeof(unsigned int)*size);
+    if (ev1Enabled()) {
+        // EV1: the same increments from every thread (relaxed atomic adds; the final counts are order-independent)
+        std::atomic<unsigned int>* acounts = reinterpret_cast<std::atomic<unsigned int>*>(counts);
+        static_assert(sizeof(std::atomic<unsigned int>) == sizeof(unsigned int), "atomic layout");
+        ev1ParallelFor(mOptions->thread, records, [&](int, long lo, long hi) {
+            for (long i = lo; i < hi; i++) {
+                Read* r = loadedReads[i];
+                int key = -1;
+                for (int pos = 20; pos <= r->length()-keylen-shiftTail; pos++) {
+                    key = seq2int(r->mSeq, pos, keylen, key);
+                    if (key >= 0)
+                        acounts[key].fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    } else
     for(int i=0; i<records; i++) {
         Read* r = loadedReads[i];
         const char* data = r->mSeq->c_str();
@@ -443,6 +591,52 @@ string Evaluator::evalAdapterAndReadNum(long& readNum, bool isR2) {
     }
 
     const int FOLD_THRESHOLD = 20;
+    // EV1: the seeds the loop below can pass to getAdapterWithSeed() (same filters, no side effects), and every
+    // (read, position) where each occurs within getAdapterWithSeed()'s scan range, in read then position order.
+    std::vector<int> ev1Seeds;
+    std::vector<std::vector<std::pair<int, int> > > ev1Occ;
+    const bool ev1 = ev1Enabled();
+    if (ev1) {
+        for(int t=0; t<topnum; t++) {
+            int key = topkeys[t];
+            string seq = int2seq(key, keylen);
+            if(key == 0)
+                continue;
+            long count = counts[key];
+            if(count<10 || count*size < total * FOLD_THRESHOLD)
+                break;
+            int diff = 0;
+            for(int s=0; s<seq.length() - 1; s++) {
+                if(seq[s] != seq[s+1])
+                    diff++;
+            }
+            if(diff <3)
+                continue;
+            if (std::find(ev1Seeds.begin(), ev1Seeds.end(), key) == ev1Seeds.end()) ev1Seeds.push_back(key);
+        }
+        if (!ev1Seeds.empty()) {
+            const int MAX_SEARCH_LENGTH = 500;   // as in getAdapterWithSeed()
+            const int nt = std::max(1, (int)std::min<long>(mOptions->thread, records));
+            std::vector<std::vector<std::vector<std::pair<int, int> > > > part(nt,
+                std::vector<std::vector<std::pair<int, int> > >(ev1Seeds.size()));
+            ev1ParallelFor(nt, records, [&](int t, long lo, long hi) {
+                for (long i = lo; i < hi; i++) {
+                    Read* r = loadedReads[i];
+                    int key = -1;
+                    for (int pos = 20; pos <= r->length()-keylen-shiftTail && pos < MAX_SEARCH_LENGTH; pos++) {
+                        key = seq2int(r->mSeq, pos, keylen, key);
+                        if (key < 0) continue;
+                        for (size_t q = 0; q < ev1Seeds.size(); q++)
+                            if (key == ev1Seeds[q]) part[t][q].push_back(std::make_pair((int)i, pos));
+                    }
+                }
+            });
+            ev1Occ.resize(ev1Seeds.size());
+            for (size_t q = 0; q < ev1Seeds.size(); q++)
+                for (int t = 0; t < nt; t++)
+                    ev1Occ[q].insert(ev1Occ[q].end(), part[t][q].begin(), part[t][q].end());
+        }
+    }
     for(int t=0; t<topnum; t++) {
         int key = topkeys[t];
         string seq = int2seq(key, keylen);
@@ -460,7 +654,18 @@ string Evaluator::evalAdapterAndReadNum(long& readNum, bool isR2) {
         if(diff <3){
             continue;
         }
-        string adapter = getAdapterWithSeed(key, loadedReads, records, keylen);
+        string adapter;
+        if (ev1) {
+            size_t q = std::find(ev1Seeds.begin(), ev1Seeds.end(), key) - ev1Seeds.begin();
+            if (q == ev1Seeds.size()) error_exit("EV1: seed missing from the precomputed set");
+            adapter = getAdapterWithSeedOcc(key, loadedReads, ev1Occ[q], keylen);
+            if (getenv("FASTP_EV1_CHECK")) {
+                string ref = getAdapterWithSeed(key, loadedReads, records, keylen);
+                if (ref != adapter) error_exit("EV1 check: seed result differs from the original");
+                cerr << "EV1 check: seed " << int2seq(key, keylen) << " result equal (" << (ref.empty() ? string("none") : ref) << ")" << endl;
+            }
+        } else
+            adapter = getAdapterWithSeed(key, loadedReads, records, keylen);
         if(!adapter.empty()){
             delete[] counts;
             for(int r=0; r<records; r++) {
@@ -531,6 +736,48 @@ string Evaluator::getAdapterWithSeed(int seed, Read** loadedReads, long records,
     } else {
         if(reachedLeaf) {
             cerr << adapter << endl;
+            return adapter;
+        } else {
+            return "";
+        }
+    }
+}
+
+// EV1: identical to getAdapterWithSeed() except that the forward and backward scans visit only the precomputed
+// occurrences of the seed (the positions where the original scans find key == seed), in the same order.
+string Evaluator::getAdapterWithSeedOcc(int seed, Read** loadedReads, const std::vector<std::pair<int, int> >& occ, int keylen) {
+    const int shiftTail = max(1, mOptions->trim.tail1);
+    NucleotideTree forwardTree(mOptions);
+    for (size_t k = 0; k < occ.size(); k++) {
+        Read* r = loadedReads[occ[k].first];
+        const int pos = occ[k].second;
+        forwardTree.addSeq(r->mSeq->substr(pos+keylen, r->length()-keylen-shiftTail-pos));
+    }
+    bool reachedLeaf = true;
+    string forwardPath = forwardTree.getDominantPath(reachedLeaf);
+
+    NucleotideTree backwardTree(mOptions);
+    for (size_t k = 0; k < occ.size(); k++) {
+        Read* r = loadedReads[occ[k].first];
+        const int pos = occ[k].second;
+        string seq =  r->mSeq->substr(0, pos);
+        string rcseq = reverse(seq);
+        backwardTree.addSeq(rcseq);
+    }
+    string backwardPath = backwardTree.getDominantPath(reachedLeaf);
+
+    string adapter = reverse(backwardPath) + int2seq(seed, keylen) + forwardPath;
+    if(adapter.length()>60)
+        adapter.resize(60);
+
+    string matchedAdapter = matchKnownAdapter(adapter);
+    if(!matchedAdapter.empty()) {
+        map<string, string> knownAdapters = getKnownAdapter();
+        if (!getenv("FASTP_EV1_CHECK")) cerr << knownAdapters[matchedAdapter] << endl << matchedAdapter << endl;
+        return matchedAdapter;
+    } else {
+        if(reachedLeaf) {
+            if (!getenv("FASTP_EV1_CHECK")) cerr << adapter << endl;
             return adapter;
         } else {
             return "";

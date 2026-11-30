@@ -23,8 +23,12 @@ SingleEndProcessor::SingleEndProcessor(Options* opt){
 
     mDuplicate = NULL;
     if(mOptions->duplicate.enabled) {
-        mDuplicate = new Duplicate(mOptions);
+        // F14: deterministic mode when eligible (no --dedup, accuracy level 1 geometry): hashes are stored per pack
+        // and replayed in input order at the end, which equals the single-thread Bloom result; the 1 GB shared
+        // Bloom buffer is then never allocated. Otherwise the unchanged shared Bloom filter is used.
+        mDuplicate = new Duplicate(mOptions, !mOptions->duplicate.dedup && !getenv("FASTP_DISABLE_DETDUP"));
     }
+    mDetDup = mDuplicate && mDuplicate->deterministic();
 
     mPackReadCounter = 0;
     mPackProcessedCounter = 0;
@@ -87,6 +91,14 @@ bool SingleEndProcessor::process(){
         initConfig(configs[t]);
     }
 
+    // F14: AW1 for this run's gzip pwrite writers, enabled before any worker starts; drained by the loop below
+    std::vector<WriterThread*> awWriters;
+    if (getenv("FASTP_DISABLE_AW1") == NULL) {
+        WriterThread* all[] = {mLeftWriter, mFailedWriter};
+        for (WriterThread* w : all)
+            if (w && w->isPwriteMode()) { w->enableAsync(); awWriters.push_back(w); }
+    }
+
     std::thread readerThread(std::bind(&SingleEndProcessor::readerTask, this));
 
     std::thread** threads = new thread*[mOptions->thread];
@@ -100,6 +112,24 @@ bool SingleEndProcessor::process(){
         leftWriterThread = new std::thread(std::bind(&SingleEndProcessor::writerTask, this, mLeftWriter));
     if(mFailedWriter)
         failedWriterThread = new std::thread(std::bind(&SingleEndProcessor::writerTask, this, mFailedWriter));
+
+    // F14 AW1: the main thread performs the workers' queued output writes until every worker has finished and
+    // nothing is queued (the last worker's setInputCompleted() waits for those writes). Same loop as paired-end.
+    if (!awWriters.empty()) {
+        for (;;) {
+            bool did = false;
+            for (WriterThread* w : awWriters) did = w->serviceAsync() || did;
+            if (did) continue;
+            if (mFinishedThreads.load(std::memory_order_acquire) >= mOptions->thread) {
+                bool pending = false;
+                for (WriterThread* w : awWriters) pending = w->asyncPending() || pending;
+                if (!pending) break;
+                continue;
+            }
+            std::unique_lock<std::mutex> lk(WriterThread::sAQMtx);
+            WriterThread::sAQCV.wait_for(lk, std::chrono::milliseconds(1));
+        }
+    }
 
     readerThread.join();
     for(int t=0; t<mOptions->thread; t++){
@@ -194,11 +224,13 @@ void SingleEndProcessor::recycleToPool(int tid, Read* r) {
         delete r;
 }
 
-bool SingleEndProcessor::processSingleEnd(ReadPack* pack, ThreadConfig* config){
+bool SingleEndProcessor::processSingleEnd(ReadPack* pack, ThreadConfig* config, long packIndex){
     // build output on stack strings, move to heap only when handing off to writers
     string outstr, failedOut;
     outstr.reserve(pack->count * 320);
     int tid = config->getThreadId();
+    // F14: per-pack (h0, h1) of every original read, in pack order; ownership passes to storePack()
+    uint32* detHash = mDetDup ? new uint32[2 * (size_t)pack->count + 1] : NULL;
 
     int readPassed = 0;
     for(int p=0;p<pack->count;p++){
@@ -211,7 +243,10 @@ bool SingleEndProcessor::processSingleEnd(ReadPack* pack, ThreadConfig* config){
 
         // handling the duplication profiling
         bool dedupOut = false;
-        if(mDuplicate) {
+        if(mDetDup) {
+            // same read, same point as checkRead(); deterministic mode is never used with --dedup
+            mDuplicate->hashReadFast(or1, &detHash[p], &detHash[pack->count + p]);
+        } else if(mDuplicate) {
             bool isDup = mDuplicate->checkRead(or1);
             if(mOptions->duplicate.dedup && isDup)
                 dedupOut = true;
@@ -314,6 +349,9 @@ bool SingleEndProcessor::processSingleEnd(ReadPack* pack, ThreadConfig* config){
         config->markProcessed(pack->count);
 
     // stack strings auto-cleanup - no manual delete needed
+
+    if (mDetDup)
+        mDuplicate->storePack(packIndex, detHash, pack->count);
 
     delete pack->data;
     delete pack;
@@ -434,13 +472,16 @@ void SingleEndProcessor::readerTask()
 void SingleEndProcessor::processorTask(ThreadConfig* config)
 {
     SingleProducerSingleConsumerList<ReadPack*>* input = config->getLeftInput();
+    // F14: the reader deals pack k to worker k % W and each worker consumes its list in order
+    const long tid = config->getThreadId();
+    long consumed = 0;
     while(true) {
         if(config->canBeStopped()){
             break;
         }
         while(input->canBeConsumed()) {
             ReadPack* data = input->consume();
-            processSingleEnd(data, config);
+            processSingleEnd(data, config, tid + (long)mOptions->thread * consumed++);
         }
         if(input->isProducerFinished()) {
             if(!input->canBeConsumed()) {
@@ -456,6 +497,10 @@ void SingleEndProcessor::processorTask(ThreadConfig* config)
         }
     }
     input->setConsumerFinished();
+
+    // F14: every worker takes one shard of the input-order replay (barriers inside), as in paired-end
+    if (mDetDup)
+        mDuplicate->endPhase((int)tid, mOptions->thread);
 
     if(mFinishedThreads.fetch_add(1, std::memory_order_release) + 1 == mOptions->thread) {
         if(mLeftWriter)

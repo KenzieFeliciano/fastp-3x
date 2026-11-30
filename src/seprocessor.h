@@ -29,7 +29,8 @@ public:
     bool process();
 
 private:
-    bool processSingleEnd(ReadPack* pack, ThreadConfig* config);
+    // F14: packIndex is the pack's input order (pack k goes to worker k % W, consumed in order)
+    bool processSingleEnd(ReadPack* pack, ThreadConfig* config, long packIndex);
     void readerTask();
     void processorTask(ThreadConfig* config);
     void initConfig(ThreadConfig* config);
@@ -47,6 +48,7 @@ private:
     WriterThread* mLeftWriter;
     WriterThread* mFailedWriter;
     Duplicate* mDuplicate;
+    bool mDetDup;   // F14: deterministic (input-order) duplication, as in the paired-end candidate
     SingleProducerSingleConsumerList<ReadPack*>** mInputLists;
     size_t mPackReadCounter;
     alignas(128) atomic_long mPackProcessedCounter;

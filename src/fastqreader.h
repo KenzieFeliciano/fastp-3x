@@ -32,14 +32,22 @@ SOFTWARE.
 #include <iostream>
 #include <fstream>
 #include <isa-l/igzip_lib.h>
+#include <zlib.h>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <deque>
+#include <vector>
 #include "readpool.h"
 
 class BgzfMtReader;
 
 class FastqReader{
 public:
-	FastqReader(string filename, bool hasQuality = true, bool phred64=false, int bgzfThreadBudget=0);
+	// baselineInflate: always use the unchanged ISA-L reader (evaluator readers, whose byte counts feed --split)
+	FastqReader(string filename, bool hasQuality = true, bool phred64=false, int bgzfThreadBudget=0, bool baselineInflate=false, bool evalSmall=false);
 	~FastqReader();
+	static void memReport();   // F16: FASTP_DEBUG_MEM summary to stderr
 	bool isZipped();
 
 	void getBytes(size_t& bytesRead, size_t& bytesTotal);
@@ -47,8 +55,15 @@ public:
 	//this function is not thread-safe
 	//do not call read() of a same FastqReader object from different threads concurrently
 	Read* read();
+	// P1 (worker-side parsing): if the next record would take read()'s whole-record fast path, append its
+	// raw text (all four lines with their '\n') to raw[rawLen..], growing raw/rawCap with realloc, store
+	// {offset in raw, name length, sequence length, strand length} in rec[0..3], consume it exactly as
+	// read() would, and return true. Otherwise consume nothing and return false (call read()).
+	bool scanFast(char*& raw, size_t& rawLen, size_t& rawCap, uint32_t* rec);
 	bool eof();
 	bool hasNoLineBreakAtEnd();
+	// candidate: decompress on a dedicated thread (same chunking as readToBufZlib); returns false if not applicable
+	bool startAsyncInflate();
 	void setReadPool(ReadPool* rp);
 
 public:
@@ -63,6 +78,7 @@ private:
 	void clearLineBreaks(char* line);
 	void readToBuf();
 	void readToBufIgzip();
+	void readToBufZlib();
 	bool bufferFinished();
 
 private:
@@ -87,6 +103,31 @@ private:
     ReadPool* mReadPool;
     BgzfMtReader* mBgzfReader;
     int mBgzfThreadBudget;
+    // candidate: zlib-ng streaming inflate (faster than ISA-L on aarch64)
+    z_stream mZ;
+    bool mUseZlib;
+    struct FastInflate* mFi;   // candidate: streaming inflater (fastinflate.cpp); NULL = zlib-ng
+    bool mBaselineInflate;
+    void initIsal();
+    bool firstChunkNeedsBaselineReader();
+    void switchToIsal();
+    bool mZMemberDone;
+    // candidate: asynchronous inflate pipeline
+    struct AsyncChunk { char* buf; int len; bool finished; };
+    void asyncProducer();
+    int inflateChunkZlib(char* out, bool* finished);
+    bool mAsync;
+    bool mAsyncFinished;
+    bool mAsyncStop;
+    bool mAsyncProducerDone;
+    char* mOrigFastqBuf;
+    bool mAsyncEndParked = false;   // F16: no chunk left; mFastqBuf parked on the original buffer
+    std::thread* mAsyncThread;
+    std::mutex mAsyncMtx;
+    std::condition_variable mAsyncCV;
+    std::deque<AsyncChunk> mAsyncQueue;
+    std::vector<char*> mAsyncFree;
+    std::vector<char*> mAsyncAll;
 
 };
 

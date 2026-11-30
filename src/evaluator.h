@@ -7,6 +7,8 @@
 #include "options.h"
 #include "util.h"
 #include "read.h"
+#include <vector>
+#include <utility>
 
 using namespace std;
 
@@ -32,6 +34,11 @@ private:
     int seq2int(string& seq, int pos, int seqlen, int lastVal = -1);
     string getAdapterWithSeed(int seed, Read** loadedReads, long records, int keylen);
     string checkKnownAdapters(Read** reads, long num);
+    // EV1 (F15): the unchanged serial versions, kept for FASTP_DISABLE_EV1=1 and the FASTP_EV1_CHECK=1 self-check
+    string checkKnownAdaptersOrig(Read** reads, long num);
+    // EV1: getAdapterWithSeed() on a precomputed list of the seed's (read, position) occurrences, in the order
+    // the original forward and backward scans visit them
+    string getAdapterWithSeedOcc(int seed, Read** loadedReads, const std::vector<std::pair<int, int> >& occ, int keylen);
 };
 
 

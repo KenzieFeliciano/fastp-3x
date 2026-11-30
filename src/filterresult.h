@@ -10,6 +10,8 @@
 #include "options.h"
 #include <fstream>
 #include <map>
+#include <vector>
+#include <string>
 
 struct classcomp {
     bool operator() (const string& lhs, const string& rhs) const {
@@ -24,6 +26,11 @@ struct classcomp {
 
 using namespace std;
 
+// candidate: adapter-map updates deferred while g_adapterLog is set (dynamic scheduling); replayed in
+// baseline per-thread order. kind 1 = single R1, 2 = single R2, 3 = paired (a1, a2).
+struct AdapterEvent { int kind; std::string a; std::string b; };
+extern thread_local std::vector<AdapterEvent>* g_adapterLog;
+
 class FilterResult{
 public:
     FilterResult(Options* opt, bool paired = false);
@@ -36,6 +43,9 @@ public:
     void addAdapterTrimmed(string adapter, bool isR2 = false);
     // for paired end
     void addAdapterTrimmed(string adapter1, string adapter2);
+    void replayAdapterEvent(const AdapterEvent& ev);
+    void applySingleAdapter(string& adapter, bool isR2);
+    void applyPairedAdapters(string& adapter1, string& adapter2);
     void incTrimmedAdapterRead(int count = 1);
     void addPolyXTrimmed(int base, int length);
     long getTotalPolyXTrimmedReads();
@@ -77,6 +87,11 @@ private:
     map<string, long, classcomp> mAdapter1;
     map<string, long, classcomp> mAdapter2;
     long* mCorrectionMatrix;
+    // F12: set on a merged result whose adapter maps hold only the keys that can reach the 1% report threshold;
+    // the totals the reports need (sum of counts, sum of length * count) are then taken from here.
+    bool mAdSummary = false;
+    long mAdTotal1 = 0, mAdBases1 = 0, mAdTotal2 = 0, mAdBases2 = 0;
+    void adapterTotals(map<string, long, classcomp>& m, long& total, long& bases);
 };
 
 #endif

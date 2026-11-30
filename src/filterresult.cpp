@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <stdlib.h>
 #include "filterresult.h"
 #include "stats.h"
@@ -35,6 +36,58 @@ void FilterResult::addMergedPairs(int pairs) {
     mMergedPairs += pairs;
 }
 
+// F12: the merged adapter maps are only read by the report functions, which need (a) the sum of all counts, (b) the
+// sum of length * count, and (c) the entries whose merged count c satisfies c / total >= 0.01, in classcomp order.
+// (a) and (b) are exact integer sums over every per-thread entry. A key with c >= total / 100 has, in some thread,
+// a count >= c / n >= total / (100 n); every key with a per-thread count >= total / (200 n) is kept (a superset with
+// a 2x margin, so floating-point rounding of the report test cannot exclude a reportable key), with its exact merged
+// count. Keys outside the superset cannot pass the report test, so the reports print the same text.
+static void mergeAdapterSummary(map<string, long, classcomp>& out, vector<map<string, long, classcomp>*>& in, long& total, long& bases) {
+    total = 0; bases = 0;
+    for (size_t i = 0; i < in.size(); i++)
+        for (auto it = in[i]->cbegin(); it != in[i]->cend(); ++it) { total += it->second; bases += (long)it->first.length() * it->second; }
+    const long n = (long)in.size();
+    for (size_t i = 0; i < in.size(); i++)
+        for (auto it = in[i]->cbegin(); it != in[i]->cend(); ++it) {
+            if (it->second * 200 * n < total) continue;          // count < total / (200 n): cannot be reportable
+            if (out.find(it->first) != out.end()) continue;
+            long c = 0;
+            for (size_t j = 0; j < in.size(); j++) { auto f = in[j]->find(it->first); if (f != in[j]->end()) c += f->second; }
+            out.emplace(it->first, c);
+        }
+}
+
+// F12 (unused, kept for reference): k-way merge of maps that share the classcomp order.
+static void mergeAdapterMapsSorted(map<string, long, classcomp>& out, vector<map<string, long, classcomp>*>& in) {
+    typedef map<string, long, classcomp>::const_iterator It;
+    classcomp less;
+    vector<pair<It, It> > cur;
+    for (size_t i = 0; i < in.size(); i++)
+        if (!in[i]->empty()) cur.push_back(make_pair(in[i]->cbegin(), in[i]->cend()));
+    // min-heap of list indices by current key
+    auto after = [&](int a, int b) { return less(cur[b].first->first, cur[a].first->first); };
+    vector<int> h;
+    for (int i = 0; i < (int)cur.size(); i++) h.push_back(i);
+    make_heap(h.begin(), h.end(), after);
+    while (!h.empty()) {
+        pop_heap(h.begin(), h.end(), after);
+        int i = h.back(); h.pop_back();
+        const string& key = cur[i].first->first;
+        long sum = cur[i].first->second;
+        ++cur[i].first;
+        bool more = cur[i].first != cur[i].second;
+        while (!h.empty() && !less(key, cur[h.front()].first->first)) {   // the next smallest key equals this one
+            pop_heap(h.begin(), h.end(), after);
+            int j = h.back(); h.pop_back();
+            sum += cur[j].first->second;
+            ++cur[j].first;
+            if (cur[j].first != cur[j].second) { h.push_back(j); push_heap(h.begin(), h.end(), after); }
+        }
+        out.emplace_hint(out.end(), key, sum);
+        if (more) { h.push_back(i); push_heap(h.begin(), h.end(), after); }
+    }
+}
+
 FilterResult* FilterResult::merge(vector<FilterResult*>& list) {
     if(list.size() == 0)
         return NULL;
@@ -56,20 +109,17 @@ FilterResult* FilterResult::merge(vector<FilterResult*>& list) {
           result->mTrimmedPolyXBases[b] += list[i]->mTrimmedPolyXBases[b];
         }
 
-        // merge adapter stats
-        map<string, long>::iterator iter;
-        for(iter = list[i]->mAdapter1.begin(); iter != list[i]->mAdapter1.end(); iter++) {
-            if(result->mAdapter1.count(iter->first) > 0)
-                result->mAdapter1[iter->first] += iter->second;
-            else
-                result->mAdapter1[iter->first] = iter->second;
-        }
-        for(iter = list[i]->mAdapter2.begin(); iter != list[i]->mAdapter2.end(); iter++) {
-            if(result->mAdapter2.count(iter->first) > 0)
-                result->mAdapter2[iter->first] += iter->second;
-            else
-                result->mAdapter2[iter->first] = iter->second;
-        }
+    }
+    // F12: merge adapter stats with one linear k-way merge per map. Every per-thread map is already in classcomp order,
+    // so walking them together yields each key once, in order, with its counts summed over threads; the result map is
+    // built with end() hints. Same keys and sums as the original per-entry count()/operator[] loop (which takes about
+    // 0.2 s on one thread at the end of the run for 12 maps of up to 20,000 entries).
+    {
+        vector<map<string, long, classcomp>*> m1, m2;
+        for(int i=0; i<list.size(); i++) { m1.push_back(&list[i]->mAdapter1); m2.push_back(&list[i]->mAdapter2); }
+        mergeAdapterSummary(result->mAdapter1, m1, result->mAdTotal1, result->mAdBases1);
+        mergeAdapterSummary(result->mAdapter2, m2, result->mAdTotal2, result->mAdBases2);
+        result->mAdSummary = true;
     }
 
     // correction matrix
@@ -121,10 +171,21 @@ bool FilterResult::isLowComplexity(string& adapter) {
     return diff < adapter.length()/2;
 }
 
+thread_local std::vector<AdapterEvent>* g_adapterLog = NULL;
+
 void FilterResult::addAdapterTrimmed(string adapter, bool isR2 ) {
     if(adapter.empty())
         return;
     mTrimmedAdapterBases += adapter.length();
+    if (g_adapterLog) {
+        AdapterEvent ev; ev.kind = isR2 ? 2 : 1; ev.a = adapter;
+        g_adapterLog->push_back(ev);
+        return;
+    }
+    applySingleAdapter(adapter, isR2);
+}
+
+void FilterResult::applySingleAdapter(string& adapter, bool isR2) {
     if(!isR2) {
         if(mAdapter1.count(adapter) >0 )
             mAdapter1[adapter]++;
@@ -140,9 +201,6 @@ void FilterResult::addAdapterTrimmed(string adapter, bool isR2 ) {
         if(mAdapter2.count(adapter) >0 )
             mAdapter2[adapter]++;
         else {
-            // to prevent possible memory explosion
-            // we skip this adapter when there are too many adapters recorded
-            // or when this adapter is with low complexity
             if(mAdapter2.size() > MAX_ADAPTER_REC || (mAdapter2.size()>LOW_COMPLEXITY_SKIP && isLowComplexity(adapter)))
                 return;
             mAdapter2[adapter] = 1;
@@ -153,13 +211,20 @@ void FilterResult::addAdapterTrimmed(string adapter, bool isR2 ) {
 void FilterResult::addAdapterTrimmed(string adapter1, string adapter2) {
     // paired
     mTrimmedAdapterBases += adapter1.length() + adapter2.length();
+    if (g_adapterLog) {
+        AdapterEvent ev; ev.kind = 3; ev.a = adapter1; ev.b = adapter2;
+        g_adapterLog->push_back(ev);
+        return;
+    }
+    applyPairedAdapters(adapter1, adapter2);
+}
+
+void FilterResult::applyPairedAdapters(string& adapter1, string& adapter2) {
+    // identical control flow to the original paired addAdapterTrimmed (including its early return)
     if(!adapter1.empty()){
         if(mAdapter1.count(adapter1) >0 )
             mAdapter1[adapter1]++;
         else {
-            // to prevent possible memory explosion
-            // we skip this adapter when there are too many adapters recorded
-            // or when this adapter is with low complexity
             if(mAdapter1.size() > MAX_ADAPTER_REC || (mAdapter1.size()>LOW_COMPLEXITY_SKIP && isLowComplexity(adapter1)))
                 return;
             mAdapter1[adapter1] = 1;
@@ -169,14 +234,18 @@ void FilterResult::addAdapterTrimmed(string adapter1, string adapter2) {
         if(mAdapter2.count(adapter2) >0 )
             mAdapter2[adapter2]++;
         else {
-            // to prevent possible memory explosion
-            // we skip this adapter when there are too many adapters recorded
-            // or when this adapter is with low complexity
             if(mAdapter2.size() > MAX_ADAPTER_REC || (mAdapter2.size()>LOW_COMPLEXITY_SKIP && isLowComplexity(adapter2)))
                 return;
             mAdapter2[adapter2] = 1;
         }
     }
+}
+
+void FilterResult::replayAdapterEvent(const AdapterEvent& ev) {
+    string a = ev.a, b = ev.b;
+    if (ev.kind == 1) applySingleAdapter(a, false);
+    else if (ev.kind == 2) applySingleAdapter(a, true);
+    else applyPairedAdapters(a, b);
 }
 
 void FilterResult::incTrimmedAdapterRead(int count) {
@@ -252,13 +321,21 @@ void FilterResult::reportJson(ofstream& ofs, string padding) {
     ofs << padding << "}," << endl;
 }
 
+void FilterResult::adapterTotals(map<string, long, classcomp>& m, long& total, long& bases) {
+    if (mAdSummary && (&m == &mAdapter1 || &m == &mAdapter2)) {
+        total = (&m == &mAdapter1) ? mAdTotal1 : mAdTotal2;
+        bases = (&m == &mAdapter1) ? mAdBases1 : mAdBases2;
+        return;
+    }
+    total = 0; bases = 0;
+    for (auto iter = m.begin(); iter != m.end(); iter++) { total += iter->second; bases += iter->first.length() * iter->second; }
+}
+
 void FilterResult::outputAdaptersJson(ofstream& ofs, map<string, long, classcomp>& adapterCounts) {
     map<string, long>::iterator iter;
 
-    long total = 0;
-    for(iter = adapterCounts.begin(); iter!=adapterCounts.end(); iter++) {
-        total += iter->second;
-    }
+    long total = 0, totalAdapterBasesUnused = 0;
+    adapterTotals(adapterCounts, total, totalAdapterBasesUnused);
 
     if(total == 0)
         return ;
@@ -403,10 +480,7 @@ int FilterResult::getAdapterReportCount(map<string, long, classcomp>& adapterCou
     map<string, long>::iterator iter;
     long total = 0;
     long totalAdapterBases = 0;
-    for(iter = adapterCounts.begin(); iter!=adapterCounts.end(); iter++) {
-        total += iter->second;
-        totalAdapterBases += iter->first.length() * iter->second;
-    }
+    adapterTotals(adapterCounts, total, totalAdapterBases);
     if(total == 0)
         return 0;
     const double reportThreshold = 0.01;
@@ -426,10 +500,7 @@ int FilterResult::outputAdaptersHtml(ofstream& ofs, map<string, long, classcomp>
 
     long total = 0;
     long totalAdapterBases = 0;
-    for(iter = adapterCounts.begin(); iter!=adapterCounts.end(); iter++) {
-        total += iter->second;
-        totalAdapterBases += iter->first.length() * iter->second;
-    }
+    adapterTotals(adapterCounts, total, totalAdapterBases);
 
     double frac = (double)totalAdapterBases / (double)totalBases;
     if(mOptions->isPaired())

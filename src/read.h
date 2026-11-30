@@ -8,6 +8,7 @@
 #include <fstream>
 #include "sequence.h"
 #include <vector>
+#include <cstdint>
 
 using namespace std;
 
@@ -23,7 +24,7 @@ public:
     string lastIndex();
     // default is Q20
     int lowQualCount(int qual=20);
-    int length();
+    int length() { return (int)mSeq->length(); }
     string toString();
     string toStringWithTag(const char* tag);
     void appendToString(string* target);
@@ -66,6 +67,12 @@ public:
 struct ReadPack {
     Read** data;
     int count;
+    size_t bytes = 0;   // candidate: FASTQ bytes of the pack's records (0 = unknown); only sizes output buffers
+    // P1 (worker-side parsing): data[i] == NULL means record i is the raw text at raw + recs[4i] with
+    // name/sequence/strand lengths recs[4i+1..3] (quality length == sequence length); the worker builds it
+    char* raw = NULL;
+    size_t rawCap = 0;
+    uint32_t* recs = NULL;
 };
 
 typedef struct ReadPack ReadPack;

@@ -29,6 +29,7 @@ private:
 private:
     Options* mOptions;
     SingleProducerSingleConsumerList<Read*>** mBufferLists;
+    int mLastList;  // candidate: consumer resumes scanning where it last found a recycled read
     size_t mProduced;
     size_t mConsumed;
     unsigned long mLimit;

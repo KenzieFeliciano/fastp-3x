@@ -108,9 +108,6 @@ int Read::lowQualCount(int qual){
 	return count;
 }
 
-int Read::length(){
-	return mSeq->length();
-}
 
 string Read::toString() {
 	return *mName + "\n" + *mSeq + "\n" + *mStrand + "\n" + *mQuality + "\n";

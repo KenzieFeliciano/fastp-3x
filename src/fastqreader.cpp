@@ -1,3 +1,4 @@
+#include <atomic>
 /*
 MIT License
 
@@ -22,9 +23,11 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
 
+#include <stdint.h>
 #include "fastqreader.h"
 #include "util.h"
 #include "bgzf.h"
+#include "fastinflate.h"
 #include <string.h>
 #include <cassert>
 
@@ -32,12 +35,24 @@ SOFTWARE.
 #define IGZIP_IN_BUF_SIZE (1<<22)
 #define GZIP_HEADER_BYTES_REQ (1<<16)
 
-FastqReader::FastqReader(string filename, bool hasQuality, bool phred64, int bgzfThreadBudget){
+// F16 memory accounting (FASTP_DEBUG_MEM): live chunk-buffer bytes of all readers and their high-water mark
+static std::atomic<long> gRbLive(0), gRbLiveHW(0);
+static inline void rbAdd(long v) { long n = gRbLive.fetch_add(v) + v; long c = gRbLiveHW.load(); while (n > c && !gRbLiveHW.compare_exchange_weak(c, n)) {} }
+void FastqReader::memReport() {
+    if (getenv("FASTP_DEBUG_MEM"))
+        fprintf(stderr, "RBUF chunk-buffer HW %.1f MiB (now %.1f MiB)\n", gRbLiveHW.load() / 1048576.0, gRbLive.load() / 1048576.0);
+}
+
+FastqReader::FastqReader(string filename, bool hasQuality, bool phred64, int bgzfThreadBudget, bool baselineInflate, bool evalSmall){
+	mBaselineInflate = baselineInflate;
 	mFilename = filename;
 	mZipped = false;
 	mFile = NULL;
 	mStdinMode = false;
-	mFastqBuf = new char[FQ_BUF_SIZE];
+	// FI_FRONT writable bytes precede every decode buffer (the inflater keeps its 32 KiB history there)
+	mFastqBuf = new char[FQ_BUF_SIZE + FI_FRONT] + FI_FRONT;
+	rbAdd(FQ_BUF_SIZE + FI_FRONT);
+	mOrigFastqBuf = mFastqBuf;
 	mBufDataLen = 0;
 	mBufUsedLen = 0;
 	mHasNoLineBreakAtEnd = false;
@@ -45,6 +60,9 @@ FastqReader::FastqReader(string filename, bool hasQuality, bool phred64, int bgz
 	mGzipInputBuffer = new unsigned char[mGzipInputBufferSize];
 	mGzipOutputBufferSize = FQ_BUF_SIZE;
 	mGzipOutputBuffer = (unsigned char*)mFastqBuf;
+	// F12: evaluator readers that only look at the first records (read length, two-colour check) read 256 KiB and
+	// inflate at most 1 MiB per refill instead of 4 MiB / 8 MiB; the records they see are the same.
+	if (evalSmall) { mGzipInputBufferSize = 1 << 18; mGzipOutputBufferSize = 1 << 20; }
 	mCounter = 0;
 	mPhred64 = phred64;
 	mHasQuality = hasQuality;
@@ -53,16 +71,43 @@ FastqReader::FastqReader(string filename, bool hasQuality, bool phred64, int bgz
 	mReadPool = NULL;
 	mBgzfReader = NULL;
 	mBgzfThreadBudget = bgzfThreadBudget;
+	mUseZlib = false;
+	mFi = NULL;
+	mZMemberDone = false;
+	mAsync = false;
+	mAsyncFinished = false;
+	mAsyncStop = false;
+	mAsyncProducerDone = false;
+	mAsyncThread = NULL;
+	memset(&mZ, 0, sizeof(mZ));
 	init();
 }
 
 FastqReader::~FastqReader(){
+	if (mAsyncThread) {
+		{ std::lock_guard<std::mutex> lk(mAsyncMtx); mAsyncStop = true; }
+		mAsyncCV.notify_all();
+		mAsyncThread->join();
+		delete mAsyncThread;
+		mAsyncThread = NULL;
+		for (size_t i = 0; i < mAsyncAll.size(); i++) { delete[] mAsyncAll[i]; rbAdd(-(long)(FQ_BUF_SIZE + FI_FRONT)); }
+		mAsyncAll.clear();
+		mFastqBuf = mOrigFastqBuf;
+	}
 	if (mBgzfReader) {
 		delete mBgzfReader;
 		mBgzfReader = NULL;
 	}
+	if (mFi) {
+		fi_free(mFi);
+		mFi = NULL;
+	} else if (mUseZlib) {
+		inflateEnd(&mZ);
+	}
+	mUseZlib = false;
 	close();
-	delete[] mFastqBuf;
+	delete[] (mOrigFastqBuf - FI_FRONT);
+	rbAdd(-(long)(FQ_BUF_SIZE + FI_FRONT));
 	delete[] mGzipInputBuffer;
 }
 
@@ -76,6 +121,8 @@ void FastqReader::setReadPool(ReadPool* rp) {
 
 
 bool FastqReader::bufferFinished() {
+	if(mAsync)
+		return mAsyncFinished;
 	if(mBgzfReader) {
 		return mBufDataLen == 0;  // BgzfMtReader returns 0 on EOF
 	} else if(mZipped) {
@@ -148,10 +195,190 @@ void FastqReader::readToBufIgzip(){
 	}
 }
 
+void FastqReader::readToBufZlib(){
+	mBufDataLen = 0;
+	if (mFi) {
+		bool finished = false;
+		mBufDataLen = inflateChunkZlib(mFastqBuf, &finished);
+		return;
+	}
+	while(mBufDataLen == 0) {
+		if (mZ.avail_in == 0 && !eof()) {
+			mZ.next_in = mGzipInputBuffer;
+			mZ.avail_in = (uInt)fread(mGzipInputBuffer, 1, mGzipInputBufferSize, mFile);
+			mGzipInputUsedBytes += mZ.avail_in;
+		}
+		if (mZMemberDone) {
+			if (mZ.avail_in == 0) {
+				if (eof())
+					break;              // clean end: last member finished, all input consumed
+				continue;               // read more input before deciding
+			}
+			inflateReset(&mZ);          // a new gzip member follows (concatenated gzip)
+			mZMemberDone = false;
+		}
+		mZ.next_out = (Bytef*)mGzipOutputBuffer;
+		mZ.avail_out = (uInt)mGzipOutputBufferSize;
+		int ret = inflate(&mZ, Z_NO_FLUSH);
+		if (ret == Z_STREAM_END)
+			mZMemberDone = true;
+		else if (ret != Z_OK && ret != Z_BUF_ERROR)
+			error_exit("igzip: encountered while decompressing file: " + mFilename);
+		mBufDataLen = (int)(mZ.next_out - (Bytef*)mGzipOutputBuffer);
+		if (mBufDataLen == 0 && !mZMemberDone && mZ.avail_in == 0 && eof())
+			error_exit("igzip: unexpected eof");
+	}
+	// bufferFinished() is eof() && mGzipState.avail_in == 0: report "more pending" until the
+	// final member has ended and every input byte is consumed (zlib may hold pending output).
+	bool more = (mZ.avail_in > 0) || !mZMemberDone;
+	mGzipState.avail_in = more ? (mZ.avail_in > 0 ? mZ.avail_in : 1) : 0;
+}
+
+int FastqReader::inflateChunkZlib(char* out, bool* finished){
+	if (mFi) {
+		// same contract as the zlib-ng path below: > 0 bytes unless the input is finished; truncation ->
+		// "unexpected eof", any other format error -> "encountered while decompressing file"
+		int fin = 0;
+		long n;
+		do {
+			n = fi_read(mFi, (unsigned char*)out, mGzipOutputBufferSize, &fin);
+			if (n == -2)
+				error_exit("igzip: unexpected eof");
+			if (n == -3)
+				error_exit("igzip: invalid gzip header found");
+			if (n < 0)
+				error_exit("igzip: encountered while decompressing file: " + mFilename);
+		} while (n == 0 && !fin);
+		// bufferFinished() == eof() && avail_in == 0; getBytes() == consumed compressed bytes
+		mGzipState.avail_in = fin ? 0 : 1;
+		mGzipInputUsedBytes = fi_in_bytes(mFi) + mGzipState.avail_in;
+		*finished = eof() && fin;
+		return (int)n;
+	}
+	// identical control flow to readToBufZlib(), writing into `out`
+	int len = 0;
+	while(len == 0) {
+		if (mZ.avail_in == 0 && !eof()) {
+			mZ.next_in = mGzipInputBuffer;
+			mZ.avail_in = (uInt)fread(mGzipInputBuffer, 1, mGzipInputBufferSize, mFile);
+			mGzipInputUsedBytes += mZ.avail_in;
+		}
+		if (mZMemberDone) {
+			if (mZ.avail_in == 0) {
+				if (eof())
+					break;
+				continue;
+			}
+			inflateReset(&mZ);
+			mZMemberDone = false;
+		}
+		mZ.next_out = (Bytef*)out;
+		mZ.avail_out = (uInt)mGzipOutputBufferSize;
+		int ret = inflate(&mZ, Z_NO_FLUSH);
+		if (ret == Z_STREAM_END)
+			mZMemberDone = true;
+		else if (ret != Z_OK && ret != Z_BUF_ERROR)
+			error_exit("igzip: encountered while decompressing file: " + mFilename);
+		len = (int)(mZ.next_out - (Bytef*)out);
+		if (len == 0 && !mZMemberDone && mZ.avail_in == 0 && eof())
+			error_exit("igzip: unexpected eof");
+	}
+	bool more = (mZ.avail_in > 0) || !mZMemberDone;
+	*finished = eof() && !more;     // == bufferFinished() right after readToBufZlib()
+	return len;
+}
+
+#include <pthread/qos.h>
+#include <sys/resource.h>
+void FastqReader::asyncProducer() {
+	// QP1 (diagnostic): optional QoS for the inflating producer, e.g. FASTP_QOS_I=ut to steer it toward E-cores.
+	if (const char* v = getenv("FASTP_QOS_I")) {
+		qos_class_t q = QOS_CLASS_DEFAULT;
+		if (!strcmp(v, "bg")) q = QOS_CLASS_BACKGROUND; else if (!strcmp(v, "ut")) q = QOS_CLASS_UTILITY;
+		else if (!strcmp(v, "in")) q = QOS_CLASS_USER_INITIATED; else if (!strcmp(v, "ui")) q = QOS_CLASS_USER_INTERACTIVE;
+		pthread_set_qos_class_self_np(q, 0);
+        setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_IMPORTANT);   // placement only: keep normal disk priority
+	}
+	for (;;) {
+		char* buf = NULL;
+		{
+			std::unique_lock<std::mutex> lk(mAsyncMtx);
+			while (!mAsyncStop && mAsyncFree.empty())
+				mAsyncCV.wait(lk);
+			if (mAsyncStop)
+				break;
+			buf = mAsyncFree.back();
+			mAsyncFree.pop_back();
+		}
+		bool finished = false;
+		int len = inflateChunkZlib(buf, &finished);
+		{
+			std::lock_guard<std::mutex> lk(mAsyncMtx);
+			AsyncChunk ch; ch.buf = buf; ch.len = len; ch.finished = finished;
+			mAsyncQueue.push_back(ch);
+			if (finished)
+				mAsyncProducerDone = true;
+		}
+		mAsyncCV.notify_all();
+		if (finished)
+			break;
+	}
+	std::lock_guard<std::mutex> lk(mAsyncMtx);
+	mAsyncProducerDone = true;
+	mAsyncCV.notify_all();
+}
+
+bool FastqReader::startAsyncInflate() {
+	// only for the zlib-ng single-stream path, and only when the first chunk did not end the input
+	if (!mUseZlib || mBgzfReader || mAsync || bufferFinished())
+		return false;
+	// F16: FASTP_ASYNC_BUFS extra chunk buffers (default 1; F12 used 4). The original buffer joins the cycle once its
+	// first chunk is consumed (readToBuf), so the default is plain double buffering: one chunk parsed while the next
+	// is inflated. F12's 4 extras plus an idle original held 32 MB more per input file than stock (runs/memsnap).
+	static const int nb = getenv("FASTP_ASYNC_BUFS") ? std::max(1, atoi(getenv("FASTP_ASYNC_BUFS"))) : 1;
+	for (int i = 0; i < nb; i++) {
+		char* b = new char[FQ_BUF_SIZE + FI_FRONT];
+		rbAdd(FQ_BUF_SIZE + FI_FRONT);
+		mAsyncAll.push_back(b);
+		mAsyncFree.push_back(b + FI_FRONT);
+	}
+	mAsyncEndParked = false;
+	mAsync = true;
+	mAsyncFinished = false;
+	mAsyncThread = new std::thread(&FastqReader::asyncProducer, this);
+	return true;
+}
+
 void FastqReader::readToBuf() {
 	mBufDataLen = 0;
 	if(mBgzfReader) {
 		mBufDataLen = mBgzfReader->read(mFastqBuf, FQ_BUF_SIZE);
+	} else if(mAsync) {
+		// hand the consumed buffer back and take the next decompressed chunk, in order
+		std::unique_lock<std::mutex> lk(mAsyncMtx);
+		// F16: every consumed chunk buffer, including the original one, goes back to the cycle; only the end-of-data
+		// state (mFastqBuf parked on the original with no chunk) hands nothing back
+		if (!mAsyncEndParked)
+			mAsyncFree.push_back(mFastqBuf);
+		mAsyncCV.notify_all();
+		while (mAsyncQueue.empty() && !mAsyncProducerDone)
+			mAsyncCV.wait(lk);
+		if (!mAsyncQueue.empty()) {
+			AsyncChunk ch = mAsyncQueue.front();
+			mAsyncQueue.pop_front();
+			mFastqBuf = ch.buf;
+			mBufDataLen = ch.len;
+			mAsyncFinished = ch.finished;
+		} else {
+			mFastqBuf = mOrigFastqBuf;
+			mBufDataLen = 0;
+			mAsyncFinished = true;
+			mAsyncEndParked = true;
+		}
+		lk.unlock();
+		mAsyncCV.notify_all();
+	} else if(mZipped && mUseZlib) {
+		readToBufZlib();
 	} else if(mZipped) {
 		readToBufIgzip();
 	} else {
@@ -182,17 +409,25 @@ void FastqReader::init(){
 			return;
 		}
 
-		isal_gzip_header_init(&mGzipHeader);
-		isal_inflate_init(&mGzipState);
-		mGzipState.crc_flag = ISAL_GZIP_NO_HDR_VER;
-		mGzipState.next_in = mGzipInputBuffer;
-		mGzipState.avail_in = fread(mGzipState.next_in, 1, mGzipInputBufferSize, mFile);
-		mGzipInputUsedBytes += mGzipState.avail_in;
-		int ret = isal_read_gzip_header(&mGzipState, &mGzipHeader);
-		if (ret != ISAL_DECOMP_OK) {
-			error_exit("igzip: Error invalid gzip header found: "  + mFilename);
-		}
+		initIsal();
 		mZipped = true;
+#if defined(__aarch64__)
+		if (!mBaselineInflate && !getenv("FASTP_DISABLE_ZLIBNG")) {
+			// Header validated exactly as before; the candidate decoder decodes the same stream from its
+			// start (it takes over the bytes already read for the header check).
+			mUseZlib = true;
+			mZMemberDone = false;
+			mGzipState.avail_in = (uInt)mGzipInputUsedBytes;
+			if (!getenv("FASTP_DISABLE_FASTINFLATE")) {
+				mFi = fi_new(mFile, mGzipInputBuffer, mGzipInputUsedBytes);
+			} else {
+				if (inflateInit2(&mZ, 31) != Z_OK)
+					error_exit("zlib: inflateInit2 failed");
+				mZ.next_in = mGzipInputBuffer;
+				mZ.avail_in = (uInt)mGzipInputUsedBytes;
+			}
+		}
+#endif
 	}
 	else {
 		if(mFilename == "/dev/stdin") {
@@ -205,6 +440,57 @@ void FastqReader::init(){
 		}
 		mZipped = false;
 	}
+	readToBuf();
+	// The unchanged line reader parses CR/LF and empty lines differently depending on where decode
+	// chunks end, and the candidate decoder's chunk ends differ from ISA-L's. If the first chunk shows
+	// either pattern, decode this file with the unchanged ISA-L reader from its start.
+	if (mUseZlib && !getenv("FASTP_DISABLE_LINE_GUARD") && firstChunkNeedsBaselineReader())
+		switchToIsal();
+}
+
+void FastqReader::initIsal() {
+	// the baseline's ISA-L setup and header check, unchanged
+	isal_gzip_header_init(&mGzipHeader);
+	isal_inflate_init(&mGzipState);
+	mGzipState.crc_flag = ISAL_GZIP_NO_HDR_VER;
+	mGzipState.next_in = mGzipInputBuffer;
+	mGzipState.avail_in = fread(mGzipState.next_in, 1, mGzipInputBufferSize, mFile);
+	mGzipInputUsedBytes += mGzipState.avail_in;
+	int ret = isal_read_gzip_header(&mGzipState, &mGzipHeader);
+	if (ret != ISAL_DECOMP_OK) {
+		error_exit("igzip: Error invalid gzip header found: "  + mFilename);
+	}
+}
+
+bool FastqReader::firstChunkNeedsBaselineReader() {
+	if (mBufDataLen <= 0)
+		return false;
+	const char* b = mFastqBuf;
+	if (memchr(b, '\r', mBufDataLen) != NULL || b[0] == '\n')
+		return true;
+	for (const char* p = b; (p = (const char*)memchr(p, '\n', b + mBufDataLen - 1 - p)) != NULL; p++)
+		if (p[1] == '\n')
+			return true;
+	return false;
+}
+
+void FastqReader::switchToIsal() {
+	if (fseek(mFile, 0, SEEK_SET) != 0)
+		return;     // not seekable: keep the candidate decoder (disclosed limitation)
+	clearerr(mFile);
+	if (mFi) {
+		fi_free(mFi);
+		mFi = NULL;
+	} else {
+		inflateEnd(&mZ);
+	}
+	mUseZlib = false;
+	mZMemberDone = false;
+	mGzipInputUsedBytes = 0;
+	mBufDataLen = 0;
+	mBufUsedLen = 0;
+	mHasNoLineBreakAtEnd = false;
+	initIsal();
 	readToBuf();
 }
 
@@ -237,18 +523,36 @@ bool FastqReader::eof() {
 	return feof(mFile);//mFile.eof();
 }
 
+
+// candidate: first index in [end, len) holding '\r' or '\n', else len (exact replacement for
+// the original byte-at-a-time scan loops; NEON on aarch64, scalar elsewhere).
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+static inline int fastp_find_eol(const char* buf, int end, int len) {
+#if defined(__aarch64__)
+    const uint8x16_t cr = vdupq_n_u8('\r'), lf = vdupq_n_u8('\n');
+    while (end + 16 <= len) {
+        uint8x16_t v = vld1q_u8((const uint8_t*)buf + end);
+        uint8x16_t m = vorrq_u8(vceqq_u8(v, cr), vceqq_u8(v, lf));
+        uint64_t bits = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(m), 4)), 0);
+        if (bits)
+            return end + (__builtin_ctzll(bits) >> 2);
+        end += 16;
+    }
+#endif
+    while (end < len && buf[end] != '\r' && buf[end] != '\n')
+        end++;
+    return end;
+}
+
 void FastqReader::getLine(string* line){
 	int copied = 0;
 
 	int start = mBufUsedLen;
 	int end = start;
 
-	while(end < mBufDataLen) {
-		if(mFastqBuf[end] != '\r' && mFastqBuf[end] != '\n')
-			end++;
-		else
-			break;
-	}
+	end = fastp_find_eol(mFastqBuf, end, mBufDataLen);
 
 	// this line well contained in this buf, or this is the last buf
 	if(end < mBufDataLen || bufferFinished()) {
@@ -279,12 +583,7 @@ void FastqReader::getLine(string* line){
 				start++;
 			end = start;
 		}
-		while(end < mBufDataLen) {
-			if(mFastqBuf[end] != '\r' && mFastqBuf[end] != '\n')
-				end++;
-			else
-				break;
-		}
+		end = fastp_find_eol(mFastqBuf, end, mBufDataLen);
 		// this line well contained in this buf
 		if(end < mBufDataLen || bufferFinished()) {
 			int len = end - start;
@@ -304,6 +603,45 @@ void FastqReader::getLine(string* line){
 	}
 
 	return;
+}
+
+bool FastqReader::scanFast(char*& raw, size_t& rawLen, size_t& rawCap, uint32_t* rec){
+	// the same conditions, in the same order, as the whole-record fast path in read(); nothing else is
+	// consumed or changed when they fail
+	const char* b = mFastqBuf;
+	const int n = mBufDataLen;
+	const int s0 = mBufUsedLen;
+	if (s0 < n && b[s0] == '@') {
+		const int e0 = fastp_find_eol(b, s0, n);
+		if (e0 < n && b[e0] == '\n') {
+			const int s1 = e0 + 1, e1 = fastp_find_eol(b, s1, n);
+			if (e1 < n && b[e1] == '\n') {
+				const int s2 = e1 + 1, e2 = fastp_find_eol(b, s2, n);
+				if (e2 < n && b[e2] == '\n' && e2 > s2 && b[s2] == '+') {
+					const int s3 = e2 + 1, e3 = fastp_find_eol(b, s3, n);
+					if (e3 < n && b[e3] == '\n' && e3 - s3 == e1 - s1) {
+						const size_t len = (size_t)(e3 + 1 - s0);
+						if (rawLen + len > rawCap) {
+							size_t cap = rawCap ? rawCap : 1;
+							while (cap < rawLen + len) cap *= 2;
+							char* nb = (char*)realloc(raw, cap);
+							if (!nb) { cerr << "out of memory" << endl; exit(-1); }
+							raw = nb; rawCap = cap;
+						}
+						memcpy(raw + rawLen, b + s0, len);
+						rec[0] = (uint32_t)rawLen;
+						rec[1] = (uint32_t)(e0 - s0);
+						rec[2] = (uint32_t)(e1 - s1);
+						rec[3] = (uint32_t)(e2 - s2);
+						rawLen += len;
+						mBufUsedLen = e3 + 1;
+						return true;
+					}
+				}
+			}
+		}
+	}
+	return false;
 }
 
 Read* FastqReader::read(){
@@ -330,6 +668,40 @@ Read* FastqReader::read(){
 		sequence = new string();
 		strand = new string();
 		quality = new string();
+	}
+
+	// candidate: whole-record fast path. When the record lies inside the current buffer, every line ends
+	// with '\n' (no '\r' anywhere in it), the name starts with '@', the strand with '+', and quality and
+	// sequence have equal length, this assigns exactly what the four getLine() calls and checks below
+	// produce and leaves mBufUsedLen where they would. Anything else takes the unchanged path from the
+	// same position (nothing has been consumed yet).
+	{
+		const char* b = mFastqBuf;
+		const int n = mBufDataLen;
+		const int s0 = mBufUsedLen;
+		if (s0 < n && b[s0] == '@') {
+			const int e0 = fastp_find_eol(b, s0, n);
+			if (e0 < n && b[e0] == '\n') {
+				const int s1 = e0 + 1, e1 = fastp_find_eol(b, s1, n);
+				if (e1 < n && b[e1] == '\n') {
+					const int s2 = e1 + 1, e2 = fastp_find_eol(b, s2, n);
+					if (e2 < n && b[e2] == '\n' && e2 > s2 && b[s2] == '+') {
+						const int s3 = e2 + 1, e3 = fastp_find_eol(b, s3, n);
+						if (e3 < n && b[e3] == '\n' && e3 - s3 == e1 - s1) {
+							name->assign(b + s0, e0 - s0);
+							sequence->assign(b + s1, e1 - s1);
+							strand->assign(b + s2, e2 - s2);
+							quality->assign(b + s3, e3 - s3);
+							mBufUsedLen = e3 + 1;
+							if(readInPool)
+								return readInPool;
+							else
+								return new Read(name, sequence, strand, quality, mPhred64);
+						}
+					}
+				}
+			}
+		}
 	}
 
 	getLine(name);

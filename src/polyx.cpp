@@ -41,6 +41,33 @@ void PolyX::trimPolyG(Read* r, FilterResult* fr, int compareReq) {
     }
 }
 
+// F2: the scan of trimPolyG() above on raw bytes, statement for statement. It reads data[0..rlen) only.
+// trimPolyG() ends with r->resize(firstGPos) when i >= compareReq, and Read::resize() ignores a negative
+// length (firstGPos is -1 only for an empty read) and never lengthens (firstGPos <= rlen - 1).
+int PolyX::polyGTrimmedLen(const char* data, int rlen, int compareReq) {
+    const int allowOneMismatchForEach = 8;
+    const int maxMismatch = 5;
+
+    int mismatch = 0;
+    int i = 0;
+    int firstGPos = rlen - 1;
+    for(i=0; i< rlen; i++) {
+        if(data[rlen - i - 1] != 'G') {
+            mismatch++;
+        } else {
+            firstGPos = rlen - i -1;
+        }
+
+        int allowedMismatch = (i+1)/allowOneMismatchForEach;
+        if(mismatch > maxMismatch || (mismatch>allowedMismatch && i>= compareReq-1) )
+            break;
+    }
+
+    if(i >= compareReq && firstGPos >= 0)
+        return firstGPos;
+    return rlen;
+}
+
 void PolyX::trimPolyX(Read* r1, Read* r2, FilterResult* fr, int compareReq) {
     trimPolyX(r1, fr, compareReq);
     trimPolyX(r2, fr, compareReq);

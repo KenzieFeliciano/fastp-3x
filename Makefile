@@ -23,9 +23,21 @@ TARGET := fastp
 
 BIN_TARGET := ${TARGET}
 
+# zlib API, used by the gzip input reader. zlib-ng's zlib-compatible build is faster, so it is
+# used when found (Homebrew: brew install zlib-ng-compat, or pass ZLIBNG_PREFIX=/path).
+# Otherwise the system zlib is used. Output is identical either way.
+ZLIBNG_PREFIX ?= $(firstword $(wildcard /opt/homebrew/opt/zlib-ng-compat /usr/local/opt/zlib-ng-compat))
+ifneq ($(wildcard $(ZLIBNG_PREFIX)/lib/libz.a),)
+  ZLIB_CFLAGS := -I$(ZLIBNG_PREFIX)/include
+  ZLIB_LIB := $(ZLIBNG_PREFIX)/lib/libz.a
+else
+  ZLIB_CFLAGS :=
+  ZLIB_LIB := -lz
+endif
+
 CXX ?= g++
-CXXFLAGS := -std=c++11 -pthread -g -O3 -MD -MP -I. -I${DIR_INC} $(foreach includedir,$(INCLUDE_DIRS),-I$(includedir)) $(HWY_CFLAGS) $(ISAL_CFLAGS) $(DEFLATE_CFLAGS) ${CXXFLAGS}
-LIBS := -lisal -ldeflate -lhwy -lpthread
+CXXFLAGS := -std=c++11 -pthread -g -O3 -MD -MP -I. -I${DIR_INC} $(ZLIB_CFLAGS) $(foreach includedir,$(INCLUDE_DIRS),-I$(includedir)) $(HWY_CFLAGS) $(ISAL_CFLAGS) $(DEFLATE_CFLAGS) ${CXXFLAGS}
+LIBS := -lisal -ldeflate -lhwy -lpthread $(ZLIB_LIB)
 
 PKG_LDFLAGS := $(HWY_LIBS) $(ISAL_LIBS) $(DEFLATE_LIBS)
 
@@ -44,11 +56,11 @@ ifeq ($(UNAME_S),Linux)
     LD_FLAGS := $(foreach librarydir,$(LIBRARY_DIRS),-L$(librarydir)) $(PKG_LDFLAGS) -static -Wl,--no-as-needed -pthread $(LIBS) $(LD_FLAGS)
   else
     # Some .a missing (e.g. conda): link .a directly + dynamic fallback
-    LD_FLAGS := $(foreach librarydir,$(LIBRARY_DIRS),-L$(librarydir)) $(PKG_LDFLAGS) $(STATIC_LIBS) $(DYNAMIC_LIBS) -lpthread $(LD_FLAGS)
+    LD_FLAGS := $(foreach librarydir,$(LIBRARY_DIRS),-L$(librarydir)) $(PKG_LDFLAGS) $(STATIC_LIBS) $(DYNAMIC_LIBS) $(ZLIB_LIB) -lpthread $(LD_FLAGS)
   endif
 else
   # macOS: .a preferred, fallback to dynamic
-  LD_FLAGS := $(foreach librarydir,$(LIBRARY_DIRS),-L$(librarydir)) $(PKG_LDFLAGS) $(STATIC_LIBS) $(DYNAMIC_LIBS) -lpthread $(LD_FLAGS)
+  LD_FLAGS := $(foreach librarydir,$(LIBRARY_DIRS),-L$(librarydir)) $(PKG_LDFLAGS) $(STATIC_LIBS) $(DYNAMIC_LIBS) $(ZLIB_LIB) -lpthread $(LD_FLAGS)
 endif
 
 
@@ -65,6 +77,11 @@ static:${OBJ}
 ${DIR_OBJ}/%.o:${DIR_SRC}/%.cpp
 	@mkdir -p $(@D)
 	$(CXX) -c $< -o $@ $(CXXFLAGS)
+
+# Self-test: checks that this build gives the same results as unchanged fastp 1.3.7.
+.PHONY:test
+test:${BIN_TARGET}
+	sh tests/run_tests.sh ./${BIN_TARGET}
 
 .PHONY:clean
 clean:

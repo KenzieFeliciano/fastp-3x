@@ -252,28 +252,36 @@ HWY_EXPORT(CountAdjacentDiffsImpl);
 HWY_EXPORT(CountMismatchesImpl);
 HWY_EXPORT(CountMismatchesBoundedImpl);
 
+// candidate: resolve each dynamic-dispatch target once (same choice Highway's first-call stub makes:
+// update the chosen target from the supported targets, then index the dispatch table) instead of
+// calling hwy::GetChosenTarget() through a dylib stub on every call.
+#define FASTP_CACHED_DISPATCH(FUNC) \
+    ([]() { static const auto fn_ = []() { hwy::GetChosenTarget().Update(hwy::SupportedTargets()); \
+        return HWY_DISPATCH_TABLE(FUNC)[hwy::GetChosenTarget().GetIndex()]; }(); return fn_; }())
+
+
 void countQualityMetrics(const char* qualstr, const char* seqstr, int len,
                          char qualThreshold, int& lowQualNum, int& nBaseNum,
                          int& totalQual) {
-    HWY_DYNAMIC_DISPATCH(CountQualityMetricsImpl)(qualstr, seqstr, len,
+    (*FASTP_CACHED_DISPATCH(CountQualityMetricsImpl))(qualstr, seqstr, len,
                                                    qualThreshold, lowQualNum,
                                                    nBaseNum, totalQual);
 }
 
 void reverseComplement(const char* src, char* dst, int len) {
-    HWY_DYNAMIC_DISPATCH(ReverseComplementImpl)(src, dst, len);
+    (*FASTP_CACHED_DISPATCH(ReverseComplementImpl))(src, dst, len);
 }
 
 int countAdjacentDiffs(const char* data, int len) {
-    return HWY_DYNAMIC_DISPATCH(CountAdjacentDiffsImpl)(data, len);
+    return (*FASTP_CACHED_DISPATCH(CountAdjacentDiffsImpl))(data, len);
 }
 
 int countMismatches(const char* a, const char* b, int len) {
-    return HWY_DYNAMIC_DISPATCH(CountMismatchesImpl)(a, b, len);
+    return (*FASTP_CACHED_DISPATCH(CountMismatchesImpl))(a, b, len);
 }
 
 int countMismatchesBounded(const char* a, const char* b, int len, int limit) {
-    return HWY_DYNAMIC_DISPATCH(CountMismatchesBoundedImpl)(a, b, len, limit);
+    return (*FASTP_CACHED_DISPATCH(CountMismatchesBoundedImpl))(a, b, len, limit);
 }
 
 // ---- Scalar reference implementations for testing ----

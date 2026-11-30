@@ -27,6 +27,7 @@ public:
     ~OverlapAnalysis();
 
     static OverlapResult analyze(string*  r1, string*  r2, int diffLimit, int overlapRequire, double diffPercentLimit, bool allowGap = false);
+    static OverlapResult analyzeRaw(const char* seq1, int len1, const char* seq2, int len2, int diffLimit, int overlapRequire, double diffPercentLimit, bool allowGap = false);
     static OverlapResult analyze(Read* r1, Read* r2, int diffLimit, int overlapRequire, double diffPercentLimit, bool allowGap = false);
     static Read* merge(Read* r1, Read* r2, OverlapResult ov);
 

@@ -1,5 +1,7 @@
+#include <unistd.h>
 #include <stdio.h>
 #include "fastqreader.h"
+#include "writerthread.h"
 #include "unittest.h"
 #include <time.h>
 #include "cmdline.h"
@@ -518,5 +520,12 @@ int main(int argc, char* argv[]){
     cerr << endl << command << endl;
     cerr << "fastp v" << FASTP_VER << ", time used: " << (t2)-t1 << " seconds" << endl;
 
+    WriterThread::memReport();   // F16 diagnostics (FASTP_DEBUG_MEM only)
+    FastqReader::memReport();
+    if (getenv("FASTP_DISABLE_Z1") == NULL && opt.isPaired()) {
+        // Z1: every output file and report is closed and all messages are written; skip static teardown
+        cerr.flush(); cout.flush(); fflush(NULL);
+        _exit(0);
+    }
     return 0;
 }
