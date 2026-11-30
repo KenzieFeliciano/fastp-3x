@@ -30,10 +30,23 @@ SOFTWARE.
 #include "fastinflate.h"
 #include <string.h>
 #include <cassert>
+#include <sys/stat.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #define FQ_BUF_SIZE (1<<23)
 #define IGZIP_IN_BUF_SIZE (1<<22)
 #define GZIP_HEADER_BYTES_REQ (1<<16)
+
+// F16 r7: late line-ending compatibility, ported from ../2026-11-11-late-line-endings/reader-fix.patch (the fix the
+// F-series never carried). Every decoded chunk and chunk seam is checked for CR or an empty line; the first dirty
+// chunk is never parsed by the candidate. The record in progress is re-read with the unchanged ISA-L reader replayed
+// from the start of the file to the record's decoded byte offset (original chunk geometry).
+namespace {
+// The current record still belongs to the reader when this is thrown.
+struct ReplayWithIsal {};
+}
 
 // F16 memory accounting (FASTP_DEBUG_MEM): live chunk-buffer bytes of all readers and their high-water mark
 static std::atomic<long> gRbLive(0), gRbLiveHW(0);
@@ -83,7 +96,7 @@ FastqReader::FastqReader(string filename, bool hasQuality, bool phred64, int bgz
 	init();
 }
 
-FastqReader::~FastqReader(){
+void FastqReader::stopAsyncInflate() {
 	if (mAsyncThread) {
 		{ std::lock_guard<std::mutex> lk(mAsyncMtx); mAsyncStop = true; }
 		mAsyncCV.notify_all();
@@ -92,8 +105,16 @@ FastqReader::~FastqReader(){
 		mAsyncThread = NULL;
 		for (size_t i = 0; i < mAsyncAll.size(); i++) { delete[] mAsyncAll[i]; rbAdd(-(long)(FQ_BUF_SIZE + FI_FRONT)); }
 		mAsyncAll.clear();
+		mAsyncFree.clear();
+		mAsyncQueue.clear();
 		mFastqBuf = mOrigFastqBuf;
 	}
+	mAsync = false;
+	mAsyncEndParked = false;
+}
+
+FastqReader::~FastqReader(){
+	stopAsyncInflate();
 	if (mBgzfReader) {
 		delete mBgzfReader;
 		mBgzfReader = NULL;
@@ -195,59 +216,17 @@ void FastqReader::readToBufIgzip(){
 	}
 }
 
-void FastqReader::readToBufZlib(){
-	mBufDataLen = 0;
-	if (mFi) {
-		bool finished = false;
-		mBufDataLen = inflateChunkZlib(mFastqBuf, &finished);
-		return;
-	}
-	while(mBufDataLen == 0) {
-		if (mZ.avail_in == 0 && !eof()) {
-			mZ.next_in = mGzipInputBuffer;
-			mZ.avail_in = (uInt)fread(mGzipInputBuffer, 1, mGzipInputBufferSize, mFile);
-			mGzipInputUsedBytes += mZ.avail_in;
-		}
-		if (mZMemberDone) {
-			if (mZ.avail_in == 0) {
-				if (eof())
-					break;              // clean end: last member finished, all input consumed
-				continue;               // read more input before deciding
-			}
-			inflateReset(&mZ);          // a new gzip member follows (concatenated gzip)
-			mZMemberDone = false;
-		}
-		mZ.next_out = (Bytef*)mGzipOutputBuffer;
-		mZ.avail_out = (uInt)mGzipOutputBufferSize;
-		int ret = inflate(&mZ, Z_NO_FLUSH);
-		if (ret == Z_STREAM_END)
-			mZMemberDone = true;
-		else if (ret != Z_OK && ret != Z_BUF_ERROR)
-			error_exit("igzip: encountered while decompressing file: " + mFilename);
-		mBufDataLen = (int)(mZ.next_out - (Bytef*)mGzipOutputBuffer);
-		if (mBufDataLen == 0 && !mZMemberDone && mZ.avail_in == 0 && eof())
-			error_exit("igzip: unexpected eof");
-	}
-	// bufferFinished() is eof() && mGzipState.avail_in == 0: report "more pending" until the
-	// final member has ended and every input byte is consumed (zlib may hold pending output).
-	bool more = (mZ.avail_in > 0) || !mZMemberDone;
-	mGzipState.avail_in = more ? (mZ.avail_in > 0 ? mZ.avail_in : 1) : 0;
-}
-
 int FastqReader::inflateChunkZlib(char* out, bool* finished){
+	// r7: decode errors are returned (-1 format, -2 unexpected eof, -3 bad header) instead of exiting here, so a
+	// guarded reader can replay with ISA-L and report the error exactly as the baseline does; readToBuf() reports
+	// them otherwise, with the same messages as before.
 	if (mFi) {
-		// same contract as the zlib-ng path below: > 0 bytes unless the input is finished; truncation ->
-		// "unexpected eof", any other format error -> "encountered while decompressing file"
 		int fin = 0;
 		long n;
 		do {
 			n = fi_read(mFi, (unsigned char*)out, mGzipOutputBufferSize, &fin);
-			if (n == -2)
-				error_exit("igzip: unexpected eof");
-			if (n == -3)
-				error_exit("igzip: invalid gzip header found");
 			if (n < 0)
-				error_exit("igzip: encountered while decompressing file: " + mFilename);
+				return static_cast<int>(n);
 		} while (n == 0 && !fin);
 		// bufferFinished() == eof() && avail_in == 0; getBytes() == consumed compressed bytes
 		mGzipState.avail_in = fin ? 0 : 1;
@@ -255,7 +234,6 @@ int FastqReader::inflateChunkZlib(char* out, bool* finished){
 		*finished = eof() && fin;
 		return (int)n;
 	}
-	// identical control flow to readToBufZlib(), writing into `out`
 	int len = 0;
 	while(len == 0) {
 		if (mZ.avail_in == 0 && !eof()) {
@@ -278,13 +256,16 @@ int FastqReader::inflateChunkZlib(char* out, bool* finished){
 		if (ret == Z_STREAM_END)
 			mZMemberDone = true;
 		else if (ret != Z_OK && ret != Z_BUF_ERROR)
-			error_exit("igzip: encountered while decompressing file: " + mFilename);
+			return -1;
 		len = (int)(mZ.next_out - (Bytef*)out);
 		if (len == 0 && !mZMemberDone && mZ.avail_in == 0 && eof())
-			error_exit("igzip: unexpected eof");
+			return -2;
 	}
+	// bufferFinished() is eof() && mGzipState.avail_in == 0: report "more pending" until the
+	// final member has ended and every input byte is consumed (zlib may hold pending output).
 	bool more = (mZ.avail_in > 0) || !mZMemberDone;
-	*finished = eof() && !more;     // == bufferFinished() right after readToBufZlib()
+	mGzipState.avail_in = more ? (mZ.avail_in > 0 ? mZ.avail_in : 1) : 0;
+	*finished = eof() && !more;
 	return len;
 }
 
@@ -312,6 +293,8 @@ void FastqReader::asyncProducer() {
 		}
 		bool finished = false;
 		int len = inflateChunkZlib(buf, &finished);
+		// r7: a speculative decode error ends production; it is reported only if the consumer needs this chunk.
+		finished = finished || len < 0;
 		{
 			std::lock_guard<std::mutex> lk(mAsyncMtx);
 			AsyncChunk ch; ch.buf = buf; ch.len = len; ch.finished = finished;
@@ -350,7 +333,9 @@ bool FastqReader::startAsyncInflate() {
 }
 
 void FastqReader::readToBuf() {
+	mChunkStart += mBufDataLen;
 	mBufDataLen = 0;
+	mReplayRequired = false;
 	if(mBgzfReader) {
 		mBufDataLen = mBgzfReader->read(mFastqBuf, FQ_BUF_SIZE);
 	} else if(mAsync) {
@@ -378,7 +363,8 @@ void FastqReader::readToBuf() {
 		lk.unlock();
 		mAsyncCV.notify_all();
 	} else if(mZipped && mUseZlib) {
-		readToBufZlib();
+		bool finished = false;
+		mBufDataLen = inflateChunkZlib(mFastqBuf, &finished);
 	} else if(mZipped) {
 		readToBufIgzip();
 	} else {
@@ -386,10 +372,29 @@ void FastqReader::readToBuf() {
 			mBufDataLen = fread(mFastqBuf, 1, FQ_BUF_SIZE, mFile);
 	}
 	mBufUsedLen = 0;
+	if (mBufDataLen < 0) {
+		const int error = mBufDataLen;
+		mBufDataLen = 0;
+		if (mGuardLineEndings) {
+			mReplayRequired = true;     // ISA-L replays to this point and reports the error as the baseline does
+			return;
+		}
+		if (error == -2)
+			error_exit("igzip: unexpected eof");
+		if (error == -3)
+			error_exit("igzip: invalid gzip header found");
+		error_exit("igzip: encountered while decompressing file: " + mFilename);
+	}
+	if (mGuardLineEndings && mBufDataLen > 0) {
+		mReplayRequired = chunkNeedsBaselineReader();
+		mPreviousEndedLf = mFastqBuf[mBufDataLen - 1] == '\n';
+	}
 
 	if(bufferFinished() && mBufDataLen>0) {
-		if(mFastqBuf[mBufDataLen-1] != '\n')
+		if(mFastqBuf[mBufDataLen-1] != '\n') {
 			mHasNoLineBreakAtEnd = true;
+			mReplayRequired = mGuardLineEndings;
+		}
 	}
 }
 
@@ -399,6 +404,12 @@ void FastqReader::init(){
 		if(mFile == NULL) {
 			error_exit("Failed to open file: " + mFilename);
 		}
+		// r7: only streams that can be replayed (regular files) use the candidate decoder; others keep the
+		// original ISA-L path. The baseline's BGZF probing is unchanged, including on nonregular files.
+#if defined(__aarch64__)
+		struct stat info;
+		const bool replayable = fstat(fileno(mFile), &info) == 0 && S_ISREG(info.st_mode);
+#endif
 
 		// Check for BGZF format — use parallel decompression if detected
 		if (isBgzf(mFile)) {
@@ -412,10 +423,11 @@ void FastqReader::init(){
 		initIsal();
 		mZipped = true;
 #if defined(__aarch64__)
-		if (!mBaselineInflate && !getenv("FASTP_DISABLE_ZLIBNG")) {
+		if (replayable && !mBaselineInflate && !getenv("FASTP_DISABLE_ZLIBNG")) {
 			// Header validated exactly as before; the candidate decoder decodes the same stream from its
 			// start (it takes over the bytes already read for the header check).
 			mUseZlib = true;
+			mGuardLineEndings = !getenv("FASTP_DISABLE_LINE_GUARD");
 			mZMemberDone = false;
 			mGzipState.avail_in = (uInt)mGzipInputUsedBytes;
 			if (!getenv("FASTP_DISABLE_FASTINFLATE")) {
@@ -442,10 +454,10 @@ void FastqReader::init(){
 	}
 	readToBuf();
 	// The unchanged line reader parses CR/LF and empty lines differently depending on where decode
-	// chunks end, and the candidate decoder's chunk ends differ from ISA-L's. If the first chunk shows
-	// either pattern, decode this file with the unchanged ISA-L reader from its start.
-	if (mUseZlib && !getenv("FASTP_DISABLE_LINE_GUARD") && firstChunkNeedsBaselineReader())
-		switchToIsal();
+	// chunks end, and the candidate decoder's chunk ends differ from ISA-L's. r7: every chunk is checked
+	// (readToBuf); a dirty first chunk means decoding this file with the unchanged ISA-L reader from its start.
+	if (mReplayRequired)
+		switchToIsal(0);
 }
 
 void FastqReader::initIsal() {
@@ -462,21 +474,42 @@ void FastqReader::initIsal() {
 	}
 }
 
-bool FastqReader::firstChunkNeedsBaselineReader() {
-	if (mBufDataLen <= 0)
-		return false;
-	const char* b = mFastqBuf;
-	if (memchr(b, '\r', mBufDataLen) != NULL || b[0] == '\n')
-		return true;
-	for (const char* p = b; (p = (const char*)memchr(p, '\n', b + mBufDataLen - 1 - p)) != NULL; p++)
-		if (p[1] == '\n')
+bool FastqReader::chunkNeedsBaselineReader() const {
+	// A single LF at the start of a later chunk may terminate a spanning line.
+	// Only CR or an empty line requires the original decoder's chunk geometry.
+	const char* bytes = mFastqBuf;
+	int i = 0;
+	bool previousLf = mPreviousEndedLf;
+#if defined(__aarch64__)
+	const uint8x16_t cr = vdupq_n_u8('\r'), lf = vdupq_n_u8('\n');
+	uint8x16_t previous = vdupq_n_u8(previousLf ? 255 : 0);
+	for (; i + 64 <= mBufDataLen; i += 64) {
+		uint8x16_t suspect = vdupq_n_u8(0);
+		for (int lane = 0; lane < 64; lane += 16) {
+			const uint8x16_t block = vld1q_u8(reinterpret_cast<const uint8_t*>(bytes + i + lane));
+			const uint8x16_t lines = vceqq_u8(block, lf);
+			suspect = vorrq_u8(suspect, vorrq_u8(vceqq_u8(block, cr),
+			                                   vandq_u8(lines, vextq_u8(previous, lines, 15))));
+			previous = lines;
+		}
+		if (vmaxvq_u8(suspect))
 			return true;
+	}
+	previousLf = vgetq_lane_u8(previous, 15) != 0;
+#endif
+	for (; i < mBufDataLen; ++i) {
+		const char byte = bytes[i];
+		if (byte == '\r' || (byte == '\n' && previousLf))
+			return true;
+		previousLf = byte == '\n';
+	}
 	return false;
 }
 
-void FastqReader::switchToIsal() {
+void FastqReader::switchToIsal(uint64_t recordStart) {
+	stopAsyncInflate();
 	if (fseek(mFile, 0, SEEK_SET) != 0)
-		return;     // not seekable: keep the candidate decoder (disclosed limitation)
+		error_exit("igzip: cannot rewind file for line-ending compatibility: " + mFilename);
 	clearerr(mFile);
 	if (mFi) {
 		fi_free(mFi);
@@ -485,13 +518,25 @@ void FastqReader::switchToIsal() {
 		inflateEnd(&mZ);
 	}
 	mUseZlib = false;
+	mGuardLineEndings = false;
 	mZMemberDone = false;
 	mGzipInputUsedBytes = 0;
 	mBufDataLen = 0;
 	mBufUsedLen = 0;
 	mHasNoLineBreakAtEnd = false;
+	mChunkStart = 0;
+	mGzipOutputBuffer = reinterpret_cast<unsigned char*>(mOrigFastqBuf);
 	initIsal();
 	readToBuf();
+	// Preserve an exhausted chunk at equality. Advancing eagerly would skip
+	// getLine's original refill branch at exactly this decoded byte offset.
+	while (recordStart > static_cast<uint64_t>(mBufDataLen)) {
+		if (bufferFinished())
+			error_exit("igzip: cannot restore FASTQ record offset: " + mFilename);
+		recordStart -= mBufDataLen;
+		readToBuf();
+	}
+	mBufUsedLen = static_cast<int>(recordStart);
 }
 
 void FastqReader::getBytes(size_t& bytesRead, size_t& bytesTotal) {
@@ -526,9 +571,6 @@ bool FastqReader::eof() {
 
 // candidate: first index in [end, len) holding '\r' or '\n', else len (exact replacement for
 // the original byte-at-a-time scan loops; NEON on aarch64, scalar elsewhere).
-#if defined(__aarch64__)
-#include <arm_neon.h>
-#endif
 static inline int fastp_find_eol(const char* buf, int end, int len) {
 #if defined(__aarch64__)
     const uint8x16_t cr = vdupq_n_u8('\r'), lf = vdupq_n_u8('\n');
@@ -575,6 +617,8 @@ void FastqReader::getLine(string* line){
 
 	while(true) {
 		readToBuf();
+		if (mReplayRequired)
+			throw ReplayWithIsal{};   // a dirty chunk never reaches the candidate parser (caught in read())
 		start = 0;
 		end = 0;
 		// handle the case that \r or \n in the start of buf
@@ -670,6 +714,30 @@ Read* FastqReader::read(){
 		quality = new string();
 	}
 
+	// r7: keep the same private storage on retry, including a pooled Read. A
+	// second pool lookup could change whether the constructor applies Phred64.
+	bool parsed;
+	const uint64_t recordStart = mChunkStart + min(mBufUsedLen, mBufDataLen);
+	try {
+		parsed = readFields(name, sequence, strand, quality);
+	} catch (const ReplayWithIsal&) {
+		switchToIsal(recordStart);
+		parsed = readFields(name, sequence, strand, quality);
+	}
+	if (parsed)
+		return readInPool ? readInPool : new Read(name, sequence, strand, quality, mPhred64);
+	if (readInPool) {
+		delete readInPool;
+	} else {
+		delete name;
+		delete sequence;
+		delete strand;
+		delete quality;
+	}
+	return NULL;
+}
+
+bool FastqReader::readFields(string* name, string* sequence, string* strand, string* quality) {
 	// candidate: whole-record fast path. When the record lies inside the current buffer, every line ends
 	// with '\n' (no '\r' anywhere in it), the name starts with '@', the strand with '+', and quality and
 	// sequence have equal length, this assigns exactly what the four getLine() calls and checks below
@@ -693,10 +761,7 @@ Read* FastqReader::read(){
 							strand->assign(b + s2, e2 - s2);
 							quality->assign(b + s3, e3 - s3);
 							mBufUsedLen = e3 + 1;
-							if(readInPool)
-								return readInPool;
-							else
-								return new Read(name, sequence, strand, quality, mPhred64);
+							return true;
 						}
 					}
 				}
@@ -710,7 +775,7 @@ Read* FastqReader::read(){
 		getLine(name);
 	}
 	if(name->empty())
-		return NULL;
+		return false;
 
 	getLine(sequence);
 	getLine(strand);
@@ -720,7 +785,7 @@ Read* FastqReader::read(){
 		cerr << *name << endl;
 		cerr << "Expected '+', got " << *strand << endl;
 		cerr << "Your FASTQ may be invalid, please check the tail of your FASTQ file" << endl;
-		return NULL;
+		return false;
 	}
 
 	if(quality->length() != sequence->length()) {
@@ -730,13 +795,10 @@ Read* FastqReader::read(){
 		cerr << *strand << endl;
 		cerr << *quality << endl;
 		cerr << "Your FASTQ may be invalid, please check the tail of your FASTQ file" << endl;
-		return NULL;
+		return false;
 	}
 
-	if(readInPool)
-		return readInPool;
-	else
-		return new Read(name, sequence, strand, quality, mPhred64);
+	return true;
 }
 
 void FastqReader::close(){

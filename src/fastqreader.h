@@ -27,6 +27,7 @@ SOFTWARE.
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include "read.h"
 #include "common.h"
 #include <iostream>
@@ -62,7 +63,7 @@ public:
 	bool scanFast(char*& raw, size_t& rawLen, size_t& rawCap, uint32_t* rec);
 	bool eof();
 	bool hasNoLineBreakAtEnd();
-	// candidate: decompress on a dedicated thread (same chunking as readToBufZlib); returns false if not applicable
+	// candidate: decompress on a dedicated thread with the same fast decoder; returns false if not applicable
 	bool startAsyncInflate();
 	void setReadPool(ReadPool* rp);
 
@@ -75,10 +76,10 @@ private:
 	void init();
 	void close();
 	void getLine(string* line);
+	bool readFields(string* name, string* sequence, string* strand, string* quality);
 	void clearLineBreaks(char* line);
 	void readToBuf();
 	void readToBufIgzip();
-	void readToBufZlib();
 	bool bufferFinished();
 
 private:
@@ -109,12 +110,18 @@ private:
     struct FastInflate* mFi;   // candidate: streaming inflater (fastinflate.cpp); NULL = zlib-ng
     bool mBaselineInflate;
     void initIsal();
-    bool firstChunkNeedsBaselineReader();
-    void switchToIsal();
+    // r7 late line-ending compatibility (../../2026-11-11-late-line-endings/reader-fix.patch)
+    bool chunkNeedsBaselineReader() const;
+    void switchToIsal(uint64_t recordStart);
+    bool mGuardLineEndings = false;
+    bool mReplayRequired = false;
+    bool mPreviousEndedLf = true; // a leading LF at byte zero is an empty line
+    uint64_t mChunkStart = 0;
     bool mZMemberDone;
     // candidate: asynchronous inflate pipeline
     struct AsyncChunk { char* buf; int len; bool finished; };
     void asyncProducer();
+    void stopAsyncInflate();
     int inflateChunkZlib(char* out, bool* finished);
     bool mAsync;
     bool mAsyncFinished;
