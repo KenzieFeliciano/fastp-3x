@@ -175,7 +175,9 @@ static forceinline u32
 dr_vlen(const u8 *vb, size_t c)
 {
 	const u64 v = get_unaligned_le64(vb + (c >> 3)) >> (c & 7);
-	const u32 t = bsf64(~v);	/* ~v != 0: its top (c & 7) bits are set */
+	/* H8b: ~v is 0 when (c & 7) == 0 and 64 A/C/G/T bytes follow, and bsf64(0) is undefined.  The bit-63 sentinel
+	 * caps t at 63 in that case only; the result is clamped to 16 below, so every value returned is unchanged. */
+	const u32 t = bsf64(~v | ((u64)1 << 63));
 
 	return t < 16 ? t : 16;
 }
@@ -529,7 +531,11 @@ hc_dr_skip_bytes(struct hc_matchfinder * const mf, struct dnarows * const dr,
 			 * sink row.  */
 			const u64 W = get_unaligned_le64(pk + (pf >> 2)) >>
 				      (2 * (pf & 3));
-			const u32 e = bsf64(~w);
+			/* H8b: bit-63 sentinel, as in dr_vlen(): ~w is 0 when
+			 * (pf & 7) == 0 and 64 A/C/G/T bytes follow.  e is only
+			 * used as min(e - k, 16) with k < 40, so capping it at 63
+			 * changes no value.  */
+			const u32 e = bsf64(~w | ((u64)1 << 63));
 			u32 k;
 
 		#define DR_RINS(K, COND)					\
