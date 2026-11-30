@@ -41,8 +41,8 @@ fastp
 *.json
 *.html
 # fastp-3x: build outputs, local binaries and data never go in git
-obj/
-lib/
+/obj/
+/lib/
 vendor/libdeflate/build/
 *.a
 *.dSYM/
