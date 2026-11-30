@@ -25,6 +25,7 @@
  * OTHER DEALINGS IN THE SOFTWARE.
  */
 
+#include <stdlib.h>	/* H8: malloc/free for the DNA-row precomputation */
 #include "deflate_compress.h"
 #include "deflate_constants.h"
 
@@ -164,6 +165,7 @@
 /* Include the needed matchfinders. */
 #define MATCHFINDER_WINDOW_ORDER	DEFLATE_WINDOW_ORDER
 #include "hc_matchfinder.h"
+#include "hc_dnarows.h"
 #include "ht_matchfinder.h"
 #if SUPPORT_NEAR_OPTIMAL_PARSING
 #  include "bt_matchfinder.h"
@@ -460,6 +462,10 @@ struct libdeflate_compressor {
 	/* The free() function for this struct, chosen at allocation time */
 	free_func_t free_func;
 
+	/* H8: per-buffer DNA-row precomputation (level 4 greedy only) */
+	u8 *dr_buf;
+	size_t dr_cap;
+
 	/* The compression level with which this compressor was created */
 	unsigned compression_level;
 
@@ -522,6 +528,9 @@ struct libdeflate_compressor {
 
 			/* Matches and literals chosen for the current block */
 			struct deflate_sequence sequences[SEQ_STORE_LENGTH + 1];
+
+			/* H8: DNA rows (level 4 greedy) */
+			struct dnarows dr;
 
 		} g; /* (g)reedy */
 
@@ -2536,8 +2545,50 @@ deflate_compress_greedy(struct libdeflate_compressor * restrict c,
 	u32 max_len = DEFLATE_MAX_MATCH_LEN;
 	u32 nice_len = MIN(c->nice_match_length, max_len);
 	u32 next_hashes[2] = {0, 0};
+	bool h3_live = false;
+	/*
+	 * H6: libdeflate files position 0 under hash3 and hash4 bucket 0
+	 * (next_hashes starts zeroed); every later position is in its true
+	 * buckets.  A min_len-4 search can differ without hash3 only through a
+	 * >= 4-byte match at position 0, which the hash4 walk reaches only if
+	 * the member's first 4 bytes hash to bucket 0.  Such members keep the
+	 * H5 path with hash3 (min_len 4 counts as hash3-live for them).
+	 */
+	const u32 h3_min = (in_nbytes >= 4 &&
+			    lz_hash(get_unaligned_le32(in),
+				    HC_MATCHFINDER_HASH4_ORDER) == 0) ? 4 : 3;
 
 	hc_matchfinder_init(&c->p.g.hc_mf);
+
+	/*
+	 * H8: DNA rows for level 4 (depth 16, nice >= 16).  rows_live tells
+	 * which representation holds the hot buckets: rows (ROWS mode) or the
+	 * stock chains (CHAINS mode, blocks that use hash3).  Both start empty.
+	 */
+	bool use_rows = false, rows_live = true;
+	u8 *dr_pk = NULL, *dr_vb = NULL;
+
+	if (c->max_search_depth == 16 && nice_len >= 16 &&
+	    c->p.g.dr.ready == 1) {
+		const size_t need = in_nbytes / 4 + in_nbytes / 8 + 128;
+
+		if (c->dr_cap < need) {
+			u8 *nb = malloc(need);
+
+			if (nb) {
+				free(c->dr_buf);
+				c->dr_buf = nb;
+				c->dr_cap = need;
+			}
+		}
+		if (c->dr_cap >= need) {
+			dr_pk = c->dr_buf;
+			dr_vb = c->dr_buf + in_nbytes / 4 + 64;
+			dr_prep(dr_pk, dr_vb, in, in_nbytes);
+			dr_rows_init(&c->p.g.dr);
+			use_rows = true;
+		}
+	}
 
 	do {
 		/* Starting a new DEFLATE block */
@@ -2553,48 +2604,220 @@ deflate_compress_greedy(struct libdeflate_compressor * restrict c,
 		min_len = calculate_min_match_len(in_next,
 						  in_max_block_end - in_next,
 						  c->max_search_depth);
-		do {
-			u32 length;
-			u32 offset;
-
-			adjust_max_and_nice_len(&max_len, &nice_len,
-						in_end - in_next);
-			length = hc_matchfinder_longest_match(
-						&c->p.g.hc_mf,
-						&in_cur_base,
-						in_next,
-						min_len - 1,
-						max_len,
-						nice_len,
-						c->max_search_depth,
-						next_hashes,
-						&offset);
-
-			if (length >= min_len &&
-			    (length > DEFLATE_MIN_MATCH_LEN ||
-			     offset <= 4096)) {
-				/* Match found */
-				deflate_choose_match(c, length, offset, true,
-						     &seq);
-				hc_matchfinder_skip_bytes(&c->p.g.hc_mf,
-							  &in_cur_base,
-							  in_next + 1,
-							  in_end,
-							  length - 1,
-							  next_hashes);
-				in_next += length;
-			} else {
-				/* No match found */
-				deflate_choose_literal(c, *in_next++, true,
-						       seq);
+		/*
+		 * H4: hash3 is consulted only when min_len <= 4.  It is kept up to
+		 * date only inside such blocks; a block with min_len >= 5 lets it
+		 * go stale, and the next min_len <= 4 block rebuilds it exactly.
+		 * min_len == 4 blocks use the fast search with hash3 upkeep.
+		 */
+		/*
+		 * H6: for min_len == 4 (best_len 3) stock's hash3 test only ends a
+		 * search early when no window position shares the first 3 bytes,
+		 * and then no 4-byte match exists either, so it never changes the
+		 * result.  hash3 is needed only for min_len <= 3 (length-3 matches).
+		 */
+		if (min_len <= h3_min) {
+			if (!h3_live) {
+				hc_matchfinder_rebuild_hash3(&c->p.g.hc_mf, in,
+							     in_cur_base, in_next,
+							     in_end, next_hashes);
+				h3_live = true;
 			}
+		} else {
+			h3_live = false;
+		}
+		if (use_rows && (h3_live || (min_len == 4 && h3_min == 4)) &&
+		    rows_live) {
+			/* H8: CHAINS mode for this block */
+			dr_rows_to_chains(&c->p.g.hc_mf, &c->p.g.dr,
+					  (mf_pos_t)((u32)(in_next - in_cur_base) -
+						     MATCHFINDER_WINDOW_SIZE));
+			rows_live = false;
+		}
+		if (min_len == 4 && h3_min == 4) {   /* H6: only members whose first 4 bytes hash to bucket 0 */
+			do {
+				u32 length;
+				u32 offset;
 
-			/* Check if it's time to output another block. */
-		} while (in_next < in_max_block_end &&
-			 seq < &c->p.g.sequences[SEQ_STORE_LENGTH] &&
-			 !should_end_block(&c->split_stats,
-					   in_block_begin, in_next, in_end));
+				adjust_max_and_nice_len(&max_len, &nice_len,
+							in_end - in_next);
+				length = hc_matchfinder_longest_match_fast_h3(
+							&c->p.g.hc_mf,
+							&in_cur_base,
+							in_next,
+							min_len - 1,
+							max_len,
+							nice_len,
+							c->max_search_depth,
+							next_hashes,
+							&offset);
 
+				if (length >= min_len &&
+				    (length > DEFLATE_MIN_MATCH_LEN ||
+				     offset <= 4096)) {
+					/* Match found */
+					deflate_choose_match(c, length, offset, true,
+							     &seq);
+					hc_matchfinder_skip_bytes(&c->p.g.hc_mf,
+								  &in_cur_base,
+								  in_next + 1,
+								  in_end,
+								  length - 1,
+								  next_hashes);
+					in_next += length;
+				} else {
+					/* No match found */
+					deflate_choose_literal(c, *in_next++, true,
+							       seq);
+				}
+
+				/* Check if it's time to output another block. */
+			} while (in_next < in_max_block_end &&
+				 seq < &c->p.g.sequences[SEQ_STORE_LENGTH] &&
+				 !should_end_block(&c->split_stats,
+						   in_block_begin, in_next, in_end));
+		} else if (h3_live) {
+			do {
+				u32 length;
+				u32 offset;
+	
+				adjust_max_and_nice_len(&max_len, &nice_len,
+							in_end - in_next);
+				length = hc_matchfinder_longest_match(
+							&c->p.g.hc_mf,
+							&in_cur_base,
+							in_next,
+							min_len - 1,
+							max_len,
+							nice_len,
+							c->max_search_depth,
+							next_hashes,
+							&offset);
+	
+				if (length >= min_len &&
+				    (length > DEFLATE_MIN_MATCH_LEN ||
+				     offset <= 4096)) {
+					/* Match found */
+					deflate_choose_match(c, length, offset, true,
+							     &seq);
+					hc_matchfinder_skip_bytes(&c->p.g.hc_mf,
+								  &in_cur_base,
+								  in_next + 1,
+								  in_end,
+								  length - 1,
+								  next_hashes);
+					in_next += length;
+				} else {
+					/* No match found */
+					deflate_choose_literal(c, *in_next++, true,
+							       seq);
+				}
+	
+				/* Check if it's time to output another block. */
+			} while (in_next < in_max_block_end &&
+				 seq < &c->p.g.sequences[SEQ_STORE_LENGTH] &&
+				 !should_end_block(&c->split_stats,
+						   in_block_begin, in_next, in_end));
+	
+		} else if (use_rows) {
+			/* H8: ROWS mode */
+			if (!rows_live) {
+				dr_chains_to_rows(&c->p.g.hc_mf, &c->p.g.dr,
+						  dr_pk, dr_vb,
+						  (size_t)(in_cur_base - in),
+						  (mf_pos_t)((u32)(in_next - in_cur_base) -
+							     MATCHFINDER_WINDOW_SIZE));
+				rows_live = true;
+			}
+			do {
+				u32 length;
+				u32 offset;
+
+				adjust_max_and_nice_len(&max_len, &nice_len,
+							in_end - in_next);
+				length = hc_dr_longest_match(
+							&c->p.g.hc_mf,
+							&c->p.g.dr,
+							dr_pk, dr_vb, in,
+							&in_cur_base,
+							in_next,
+							min_len - 1,
+							max_len,
+							nice_len,
+							c->max_search_depth,
+							next_hashes,
+							&offset);
+
+				if (length >= min_len &&
+				    (length > DEFLATE_MIN_MATCH_LEN ||
+				     offset <= 4096)) {
+					/* Match found */
+					deflate_choose_match(c, length, offset, true,
+							     &seq);
+					hc_dr_skip_bytes(&c->p.g.hc_mf,
+							 &c->p.g.dr,
+							 dr_pk, dr_vb, in,
+							 &in_cur_base,
+							 in_next + 1,
+							 in_end,
+							 length - 1,
+							 next_hashes);
+					in_next += length;
+				} else {
+					/* No match found */
+					deflate_choose_literal(c, *in_next++, true,
+							       seq);
+				}
+
+				/* Check if it's time to output another block. */
+			} while (in_next < in_max_block_end &&
+				 seq < &c->p.g.sequences[SEQ_STORE_LENGTH] &&
+				 !should_end_block(&c->split_stats,
+						   in_block_begin, in_next, in_end));
+		} else {
+			do {
+				u32 length;
+				u32 offset;
+	
+				adjust_max_and_nice_len(&max_len, &nice_len,
+							in_end - in_next);
+				length = hc_matchfinder_longest_match_fast(
+							&c->p.g.hc_mf,
+							&in_cur_base,
+							in_next,
+							min_len - 1,
+							max_len,
+							nice_len,
+							c->max_search_depth,
+							next_hashes,
+							&offset);
+	
+				if (length >= min_len &&
+				    (length > DEFLATE_MIN_MATCH_LEN ||
+				     offset <= 4096)) {
+					/* Match found */
+					deflate_choose_match(c, length, offset, true,
+							     &seq);
+					hc_matchfinder_skip_bytes_noh3(&c->p.g.hc_mf,
+								  &in_cur_base,
+								  in_next + 1,
+								  in_end,
+								  length - 1,
+								  next_hashes);
+					in_next += length;
+				} else {
+					/* No match found */
+					deflate_choose_literal(c, *in_next++, true,
+							       seq);
+				}
+	
+				/* Check if it's time to output another block. */
+			} while (in_next < in_max_block_end &&
+				 seq < &c->p.g.sequences[SEQ_STORE_LENGTH] &&
+				 !should_end_block(&c->split_stats,
+						   in_block_begin, in_next, in_end));
+	
+		}
 		deflate_finish_block(c, os, in_block_begin,
 				     in_next - in_block_begin,
 				     c->p.g.sequences, in_next == in_end);
@@ -3917,6 +4140,8 @@ libdeflate_alloc_compressor_ex(int compression_level,
 		       options->free_func : libdeflate_default_free_func;
 
 	c->compression_level = compression_level;
+	c->dr_buf = NULL;
+	c->dr_cap = 0;
 
 	/*
 	 * The higher the compression level, the more we should bother trying to
@@ -3948,6 +4173,7 @@ libdeflate_alloc_compressor_ex(int compression_level,
 		c->impl = deflate_compress_greedy;
 		c->max_search_depth = 16;
 		c->nice_match_length = 30;
+		dr_build_tables(&c->p.g.dr);	/* H8 */
 		break;
 	case 5:
 		c->impl = deflate_compress_lazy;
@@ -4074,8 +4300,10 @@ libdeflate_deflate_compress(struct libdeflate_compressor *c,
 LIBDEFLATEAPI void
 libdeflate_free_compressor(struct libdeflate_compressor *c)
 {
-	if (c)
+	if (c) {
+		free(c->dr_buf);	/* H8 */
 		libdeflate_aligned_free(c->free_func, c);
+	}
 }
 
 unsigned int
