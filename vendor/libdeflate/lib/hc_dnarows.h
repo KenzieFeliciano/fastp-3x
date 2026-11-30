@@ -47,9 +47,12 @@
 #ifdef DR_STATS
 #include <stdio.h>
 static unsigned long long drs_fast, drs_slow_short, drs_slow_col, drs_slow_amb, drs_hototh, drs_r2c, drs_c2r, drs_skdna, drs_sknon, drs_skgen, drs_c2r_dna;
+static unsigned long long drp_dna, drp_non, drp_gen, drp_gen_long, drp_gen_long_pos, drp_gen_dna, drp_gen_short;
 __attribute__((destructor)) static void drs_print(void) {
 	fprintf(stderr, "DR_STATS fast %llu slow(short %llu collider %llu ambiguous %llu) hot-nonDNA %llu rows->chains %llu chains->rows %llu (DNA entries %llu) skips dna %llu non %llu general %llu\n",
 		drs_fast, drs_slow_short, drs_slow_col, drs_slow_amb, drs_hototh, drs_r2c, drs_c2r, drs_c2r_dna, drs_skdna, drs_sknon, drs_skgen);
+	fprintf(stderr, "DR_POS fast-dna %llu non %llu general %llu (of which skips>40: %llu skips / %llu pos; skips<4: %llu; DNA bytes in general %llu)\n",
+		drp_dna, drp_non, drp_gen, drp_gen_long, drp_gen_long_pos, drp_gen_short, drp_gen_dna);
 }
 #  define DRS(x) ((void)(x)++)
 #else
@@ -575,6 +578,9 @@ hc_dr_skip_bytes(struct hc_matchfinder * const mf, struct dnarows * const dr,
 			dr->r[r_].vl[h_] = (u8)(t_ < 16 ? t_ : 16);		\
 		}
 			DRS(drs_skdna);
+#ifdef DR_STATS
+			drp_dna += count;
+#endif
 			DR_RINS(0, 1) DR_RINS(1, 1) DR_RINS(2, 1) DR_RINS(3, 1)
 			DR_RINS(4, count > 4) DR_RINS(5, count > 5)
 		#undef DR_RINS
@@ -592,6 +598,9 @@ hc_dr_skip_bytes(struct hc_matchfinder * const mf, struct dnarows * const dr,
 			u32 j;
 
 			DRS(drs_sknon);
+#ifdef DR_STATS
+			drp_non += count;
+#endif
 			hash4 = next_hashes[1];
 			for (j = 0; j < 4; j++) {
 				mf->next_tab[cur_pos + j] = mf->hash4_tab[hash4];
@@ -617,7 +626,81 @@ hc_dr_skip_bytes(struct hc_matchfinder * const mf, struct dnarows * const dr,
 			goto done;
 		}
 	}
+#ifndef H10_SEGSKIP
+#define H10_SEGSKIP 1
+#endif
+#if H10_SEGSKIP
+	/*
+	 * H10: segmented general skip.  The same inserts as the per-position loop
+	 * below (dr_insert_one: a DNA position, i.e. 4 A/C/G/T bytes from it, goes
+	 * to its row with dr_code/dr_vlen; any other position to its hash4 chain),
+	 * in the same increasing position order, with the window slide at the same
+	 * point.  Only the classification changes: whole runs of DNA / non-DNA
+	 * positions are taken from the dr_prep bitmap (52 positions per load, so the
+	 * 4-byte test at j+3 <= 54 stays inside the >= 57 valid bits), instead of a
+	 * data-dependent branch per position.
+	 */
+	{
+		u32 left = count;
+
+		DRS(drs_skgen);
+#ifdef DR_STATS
+		drp_gen += count; if (count > 40) { drp_gen_long++; drp_gen_long_pos += count; } if (count < 4) drp_gen_short++;
+#endif
+		while (left) {
+			u32 n, j;
+
+			if (cur_pos == MATCHFINDER_WINDOW_SIZE) {
+				hc_matchfinder_slide_window_noh3(mf);
+				dr_rows_slide(dr);
+				*in_base_p += MATCHFINDER_WINDOW_SIZE;
+				cur_pos = 0;
+			}
+			n = left < 52 ? left : 52;
+			if (n > MATCHFINDER_WINDOW_SIZE - cur_pos)
+				n = MATCHFINDER_WINDOW_SIZE - cur_pos;
+			{
+				const u64 w = get_unaligned_le64(vb + (pf >> 3)) >> (pf & 7);
+				const u64 m = w & (w >> 1) & (w >> 2) & (w >> 3) &
+					      (((u64)1 << n) - 1);
+
+				for (j = 0; j < n; ) {
+					const u64 rest = m >> j;
+					u32 run;
+
+					if (rest & 1) {
+						run = (u32)bsf64(~rest);	/* ~rest != 0: bits >= n are 0 in m */
+						if (run > n - j) run = n - j;
+						for (u32 t = 0; t < run; t++)
+							dr_row_put(dr, dr_code(pk, pf + j + t),
+								   (mf_pos_t)(cur_pos + j + t),
+								   dr_vlen(vb, pf + j + t));
+					} else {
+						run = rest ? (u32)bsf64(rest) : n - j;
+						if (run > n - j) run = n - j;
+						for (u32 t = 0; t < run; t++) {
+							const u32 h = lz_hash(get_unaligned_le32(in + pf + j + t),
+									      HC_MATCHFINDER_HASH4_ORDER);
+
+							mf->next_tab[cur_pos + j + t] = mf->hash4_tab[h];
+							mf->hash4_tab[h] = cur_pos + j + t;
+						}
+					}
+					j += run;
+				}
+			}
+			pf += n;
+			cur_pos += n;
+			left -= n;
+		}
+		goto done;
+	}
+#endif
 	DRS(drs_skgen);
+#ifdef DR_STATS
+	drp_gen += count; if (count > 40) { drp_gen_long++; drp_gen_long_pos += count; } if (count < 4) drp_gen_short++;
+	{ size_t a = pf, n = count; while (n) { const u32 k = n < 56 ? (u32)n : 56; drp_gen_dna += (u32)__builtin_popcountll((get_unaligned_le64(vb + (a >> 3)) >> (a & 7)) & (((u64)1 << k) - 1)); a += k; n -= k; } }
+#endif
 	{
 		u32 k;
 
