@@ -25,7 +25,11 @@
  * OTHER DEALINGS IN THE SOFTWARE.
  */
 
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#  define _DARWIN_C_SOURCE	/* H11: clock_gettime_nsec_np */
+#endif
 #include <stdlib.h>	/* H8: malloc/free for the DNA-row precomputation */
+#include <time.h>	/* H11: thread CPU clock */
 #include "deflate_compress.h"
 #ifdef H8C_STATS
 #include <stdio.h>
@@ -471,6 +475,9 @@ struct libdeflate_compressor {
 	/* H8c: running (EMA, 1/8 per block) DNA-search / long-match / DNA-insert counts across all
 	 * blocks this compressor has seen; they drive the ROWS/chains choice (speed only). */
 	u64 h8c_s, h8c_lg, h8c_ins;
+	/* H11: per-member ROWS/chains choice from measured thread CPU time per byte (speed only; both modes are exact).
+	 * h11_e[m]: EMA (1/8) of CPU ns per KiB in mode m (0 chains, 1 rows); h11_n[m]: samples; h11_k: members seen. */
+	u64 h11_e[2], h11_n[2], h11_k;
 #ifdef H8C_STATS
 	u64 st_rows, st_chains, st_h3, st_flips, st_rows_b, st_chains_b;
 #endif
@@ -2543,6 +2550,23 @@ deflate_compress_fastest(struct libdeflate_compressor * restrict c,
 /*
  * This is the "greedy" DEFLATE compressor. It always chooses the longest match.
  */
+/* H11: this thread's CPU time in ns (0 where unavailable, which makes the choice fall back to chains) */
+static u64
+h11_cpu_ns(void)
+{
+#if defined(__APPLE__)
+	return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+#elif defined(CLOCK_THREAD_CPUTIME_ID)
+	struct timespec t;
+
+	if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) != 0)
+		return 0;
+	return (u64)t.tv_sec * 1000000000u + (u64)t.tv_nsec;
+#else
+	return 0;
+#endif
+}
+
 static void
 deflate_compress_greedy(struct libdeflate_compressor * restrict c,
 			const u8 *in, size_t in_nbytes,
@@ -2602,9 +2626,44 @@ deflate_compress_greedy(struct libdeflate_compressor * restrict c,
 		rows_pref = 22 * (c->h8c_s - c->h8c_lg) > 36 * c->h8c_lg + 2 * c->h8c_ins;
 #endif
 	u64 blk_s = 0, blk_lg = 0, blk_ins = 0;
-
+#ifndef H11
+#define H11 1
+#endif
+#if H11
+	/*
+	 * H11: choose ROWS (H10) or plain chains (H6) for this whole member from the measured thread CPU time per byte of
+	 * earlier members. The first two eligible members probe rows then chains; afterwards the cheaper mode runs and
+	 * every 16th member (every 64th when the other mode is >12.5% slower) probes the other one. A chains member skips the DNA-row precomputation and all H8c counting.
+	 * The output is identical in both modes, so the choice changes speed only.
+	 */
+	int h11_mode = -1;
+	u64 h11_t0 = 0;
+	if (c->max_search_depth == 16 && nice_len >= 16 && c->p.g.dr.ready == 1 && in_nbytes >= 65536) {
+#ifdef H11_FORCE
+		if (1)
+			h11_mode = H11_FORCE;   /* diagnostic builds only: 0 chains, 1 rows */
+		else
+#endif
+		if (c->h11_n[1] == 0)
+			h11_mode = 1;
+		else if (c->h11_n[0] == 0)
+			h11_mode = 0;
+		else {
+			const int better = c->h11_e[1] < c->h11_e[0];
+			const u64 eb = c->h11_e[better], ew = c->h11_e[!better];
+			/* probe the other mode every 16th member, or every 64th when it is more than 12.5% slower */
+			const u64 mask = (ew > eb + (eb >> 3)) ? 63 : 15;
+			h11_mode = ((++c->h11_k & mask) == 0) ? !better : better;
+		}
+		h11_t0 = h11_cpu_ns();
+		rows_pref = (h11_mode == 1);
+	}
+	if (h11_mode == 1)
+#else
 	if (c->max_search_depth == 16 && nice_len >= 16 &&
-	    c->p.g.dr.ready == 1) {
+	    c->p.g.dr.ready == 1)
+#endif
+	{
 		const size_t need = in_nbytes / 4 + in_nbytes / 8 + 128;
 
 		if (c->dr_cap < need) {
@@ -2876,7 +2935,7 @@ deflate_compress_greedy(struct libdeflate_compressor * restrict c,
 		if (use_rows) {
 #if H8C_FORCE == 3
 			rows_pref = !rows_pref;
-#elif H8C_FORCE == 0
+#elif H8C_FORCE == 0 && !H11
 			if (blk_s + blk_ins >= 256) {   /* tiny or hash3 blocks leave the estimate unchanged */
 				/* counts are the same whichever mode ran the block, so the
 				 * choice is a function of the data stream only */
@@ -2895,6 +2954,13 @@ deflate_compress_greedy(struct libdeflate_compressor * restrict c,
 				     in_next - in_block_begin,
 				     c->p.g.sequences, in_next == in_end);
 	} while (in_next != in_end && !os->overflow);
+#if H11
+	if (h11_mode >= 0) {
+		const u64 e = (h11_cpu_ns() - h11_t0) * 1024 / in_nbytes;
+		c->h11_e[h11_mode] = c->h11_n[h11_mode] ? c->h11_e[h11_mode] - (c->h11_e[h11_mode] >> 3) + (e >> 3) : e;
+		c->h11_n[h11_mode]++;
+	}
+#endif
 }
 
 static forceinline void
@@ -4216,6 +4282,7 @@ libdeflate_alloc_compressor_ex(int compression_level,
 	c->dr_buf = NULL;
 	c->dr_cap = 0;
 	c->h8c_s = c->h8c_lg = c->h8c_ins = 0;   /* H8c */
+	c->h11_e[0] = c->h11_e[1] = c->h11_n[0] = c->h11_n[1] = c->h11_k = 0;   /* H11 */
 #ifdef H8C_STATS
 	c->st_rows = c->st_chains = c->st_h3 = c->st_flips = c->st_rows_b = c->st_chains_b = 0;
 #endif
