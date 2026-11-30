@@ -1,6 +1,43 @@
 #include "adaptertrimmer.h"
 #include "matcher.h"
 #include "simd.h"
+#include <climits>
+#include <vector>
+
+// F17c: exact replacement for stock's one-gap search loops in trimBySequence.
+// Stock calls Matcher::matchWithOneInsertion(ins, nor, c, c/8 - 1) for pos = 0, 1, ... with c(pos) = min(cBase - pos,
+// cCap). The pointers are NOT offset by pos (stock behaviour, kept), so each call depends on c only.
+// matchWithOneInsertion(ins, nor, c, d) == exists i in [1, c-1] with L(i-1) + R(i) <= d, where
+//   L(i-1) = #{k < i : ins[k] != nor[k]} = P(i)                 (prefix, aligned)
+//   R(i)   = #{i <= k < c : ins[k+1] != nor[k]} = S(c) - S(i)   (suffix, shifted by one; S(k) = #{j < k : ins[j+1] != nor[j]})
+// Its early exits never change that answer: the first loop stops once L(i) + R(c-1) > d, and the final loop returns
+// false at the same index, before any later L is read; since R(i) >= R(c-1) no later i could pass. The second loop's
+// stop sets R(p) = d+1 for p < i only where the true L(p-1) + R(p) >= L(0) + R(i) > d already. Hence the result is
+//   S(c) + min_{1<=i<=c-1} (P(i) - S(i)) <= d,
+// computed here for every c with one O(cmax) pass instead of one O(c) call per pos. Returns stock's pos, or -1.
+// Verified against stock's code by unit-negctl-free brute force (../adaptertest.cpp).
+static int firstOneGapMatch(const char* ins, const char* nor, int cBase, int cCap, int posEnd) {
+    if (posEnd <= 0) return -1;
+    const int cmax = std::min(cBase, cCap);          // c(0) is the largest c the loop can use
+    if (cmax < 2) return -1;                         // c <= 1: no insertion point, stock returns false
+    thread_local std::vector<int> S, M;
+    if ((int)S.size() < cmax + 1) { S.resize(cmax + 1); M.resize(cmax + 1); }
+    int P = 0;                                       // P(k) while building
+    S[0] = 0;
+    M[0] = M[1] = INT_MAX;
+    int best = INT_MAX;                              // min_{1<=i<=k-1} (P(i) - S(i))
+    for (int k = 1; k <= cmax; k++) {
+        if (k >= 2) M[k] = best = std::min(best, P - S[k - 1]);   // adds i = k-1 (P == P(k-1) here)
+        P += ins[k - 1] != nor[k - 1];
+        S[k] = S[k - 1] + (ins[k] != nor[k - 1]);
+    }
+    for (int pos = 0; pos < posEnd; pos++) {
+        const int c = std::min(cBase - pos, cCap);
+        if (c >= 2 && S[c] + M[c] <= c / 8 - 1)
+            return pos;
+    }
+    return -1;
+}
 
 AdapterTrimmer::AdapterTrimmer(){
 }
@@ -104,16 +141,14 @@ bool AdapterTrimmer::trimBySequence(Read* r, FilterResult* fr, string& adapterse
     // we try insertion in the sequence
     bool hasInsertion = false;
     if(!found) {
-        for(pos = 0; pos<rlen-matchReq-1; pos++) {
-            int cmplen = min(rlen - pos - 1, alen);
-            int allowedMismatch = cmplen/allowOneMismatchForEach -1;
-            bool matched = Matcher::matchWithOneInsertion(rdata, adata, cmplen, allowedMismatch);
-            if(matched) {
-                found = true;
-                hasInsertion = true;
-                //cerr << ".";
-                break;
-            }
+        // F17c: same result and pos as stock's loop over Matcher::matchWithOneInsertion(rdata, adata,
+        // min(rlen - pos - 1, alen), cmplen/8 - 1) for pos < rlen - matchReq - 1 (see firstOneGapMatch)
+        static_assert(sizeof(int) >= 4, "");
+        const int p = firstOneGapMatch(rdata, adata, rlen - 1, alen, rlen - matchReq - 1);
+        if (p >= 0) {
+            pos = p;
+            found = true;
+            hasInsertion = true;
         }
     }
 
@@ -121,16 +156,13 @@ bool AdapterTrimmer::trimBySequence(Read* r, FilterResult* fr, string& adapterse
     // we then try deletion in the sequence
     bool hasDeletion = false;
     if(!found) {
-        for(pos = 0; pos<rlen-matchReq; pos++) {
-            int cmplen = min(rlen - pos, alen - 1);
-            int allowedMismatch = cmplen/allowOneMismatchForEach -1;
-            bool matched = Matcher::matchWithOneInsertion(adata, rdata, cmplen, allowedMismatch);
-            if(matched) {
-                found = true;
-                hasDeletion = true;
-                //cerr << "|";
-                break;
-            }
+        // F17c: same result and pos as stock's loop over Matcher::matchWithOneInsertion(adata, rdata,
+        // min(rlen - pos, alen - 1), cmplen/8 - 1) for pos < rlen - matchReq
+        const int p = firstOneGapMatch(adata, rdata, rlen, alen - 1, rlen - matchReq);
+        if (p >= 0) {
+            pos = p;
+            found = true;
+            hasDeletion = true;
         }
     }
 
