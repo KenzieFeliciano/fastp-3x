@@ -8,6 +8,7 @@
 #include <atomic>
 #include <vector>
 #include <algorithm>
+#include <array>
 #include <cstdint>
 
 // EV1 (F15): exact parallel adapter auto-detection. Every result equals the serial code's; see each function.
@@ -830,8 +831,70 @@ string Evaluator::getAdapterWithSeed(int seed, Read** loadedReads, long records,
 
 // EV1: identical to getAdapterWithSeed() except that the forward and backward scans visit only the precomputed
 // occurrences of the seed (the positions where the original scans find key == seed), in the same order.
+// F19 (from Codex's research, experiments/research/IMPLEMENTATION_HANDOFFS.md "S7 de novo adapter consensus by stable
+// filtering"; checker experiments/research/dominant_path_check.cpp): NucleotideTree::getDominantPath() without building
+// the tree. At each depth the active occurrences are exactly those that reached the current trie node, so the eight
+// counts (byte & 7, 'N' skipped) are its child counts and the first counted byte is the one the trie stored. Stable
+// compaction keeps the winning child's occurrences. Same < 50 support stop, same >= 0.95 dominance test, same leaf flag.
+namespace {
+struct SeedSpan {
+    const string* read;
+    int begin, end;
+};
+string selectDominantPath(const std::vector<SeedSpan>& spans, bool backwards, bool& leaf) {
+    std::vector<size_t> active(spans.size());
+    for (size_t i = 0; i < spans.size(); ++i) active[i] = i;
+    string path;
+    for (int depth = 0; ; ++depth) {
+        std::array<int, 8> counts{};
+        std::array<char, 8> first{};
+        auto next = [&](size_t i) -> int {
+            const SeedSpan& span = spans[i];
+            if (depth >= span.end - span.begin) return -1;
+            const int index = backwards ? span.end - 1 - depth : span.begin + depth;
+            const unsigned char c = (*span.read)[index];
+            return c == 'N' ? -1 : c;
+        };
+        int total = 0;
+        for (size_t i : active) {
+            const int c = next(i);
+            if (c < 0) continue;
+            if (counts[c & 7]++ == 0) first[c & 7] = static_cast<char>(c);
+            ++total;
+        }
+        if (total < 50) return path;
+        int slot = 0;
+        while (slot < 8 && counts[slot] / static_cast<double>(total) < 0.95) ++slot;
+        if (slot == 8) { leaf = false; return path; }
+        path.push_back(first[slot]);
+        active.erase(std::remove_if(active.begin(), active.end(), [&](size_t i) {
+            const int c = next(i);
+            return c < 0 || (c & 7) != slot;
+        }), active.end());
+    }
+}
+}  // namespace
+
 string Evaluator::getAdapterWithSeedOcc(int seed, Read** loadedReads, const std::vector<std::pair<int, int> >& occ, int keylen) {
     const int shiftTail = max(1, mOptions->trim.tail1);
+    if (!getenv("FASTP_DISABLE_STABLE_FILTER")) {
+        // Every occurrence satisfies pos <= length - keylen - shiftTail (the scan range), so the forward span is the
+        // stock substr(pos + keylen, length - keylen - shiftTail - pos) and the backward span is substr(0, pos) read
+        // in reverse.
+        std::vector<SeedSpan> spans;
+        spans.reserve(occ.size());
+        for (size_t k = 0; k < occ.size(); k++) {
+            Read* r = loadedReads[occ[k].first];
+            spans.push_back({r->mSeq, occ[k].second + keylen, r->length() - shiftTail});
+        }
+        bool reachedLeaf = true;
+        string forwardPath = selectDominantPath(spans, false, reachedLeaf);
+        spans.clear();
+        for (size_t k = 0; k < occ.size(); k++)
+            spans.push_back({loadedReads[occ[k].first]->mSeq, 0, occ[k].second});
+        string backwardPath = selectDominantPath(spans, true, reachedLeaf);
+        return finishSeedAdapter(seed, keylen, forwardPath, backwardPath, reachedLeaf);
+    }
     NucleotideTree forwardTree(mOptions);
     for (size_t k = 0; k < occ.size(); k++) {
         Read* r = loadedReads[occ[k].first];
@@ -850,7 +913,11 @@ string Evaluator::getAdapterWithSeedOcc(int seed, Read** loadedReads, const std:
         backwardTree.addSeq(rcseq);
     }
     string backwardPath = backwardTree.getDominantPath(reachedLeaf);
+    return finishSeedAdapter(seed, keylen, forwardPath, backwardPath, reachedLeaf);
+}
 
+// The tail of getAdapterWithSeedOcc(), shared by the tree and the stable-filter paths (unchanged stock logic).
+string Evaluator::finishSeedAdapter(int seed, int keylen, const string& forwardPath, const string& backwardPath, bool reachedLeaf) {
     string adapter = reverse(backwardPath) + int2seq(seed, keylen) + forwardPath;
     if(adapter.length()>60)
         adapter.resize(60);

@@ -39,6 +39,7 @@ private:
     // EV1: getAdapterWithSeed() on a precomputed list of the seed's (read, position) occurrences, in the order
     // the original forward and backward scans visit them
     string getAdapterWithSeedOcc(int seed, Read** loadedReads, const std::vector<std::pair<int, int> >& occ, int keylen);
+    string finishSeedAdapter(int seed, int keylen, const string& forwardPath, const string& backwardPath, bool reachedLeaf);
 };
 
 
