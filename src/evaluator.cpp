@@ -8,6 +8,7 @@
 #include <atomic>
 #include <vector>
 #include <algorithm>
+#include <cstdint>
 
 // EV1 (F15): exact parallel adapter auto-detection. Every result equals the serial code's; see each function.
 static bool ev1Enabled() { return getenv("FASTP_DISABLE_EV1") == NULL; }
@@ -40,6 +41,78 @@ static inline int ev1MatchAdapter(const char* rdata, int rlen, const char* adata
         if (matched) return mismatch;
     }
     return -1;
+}
+
+// F17d: exact seeded replacement for ev1MatchAdapter over all adapters of one read (single-thread efficiency).
+// Claim: if position pos matches (mismatches over c = min(rlen-pos, alen) <= c/16, pos < rlen-8), the alignment
+// contains an exact 8-mer at some offset i with i+8 <= c. Proof: alen >= 19 and pos <= rlen-9 give c >= 9. If c < 16 the
+// allowance is 0 and the whole alignment (>= 9 bases) is exact. If c >= 16, m = c/16 mismatches, and splitting [0,c)
+// into m+1 near-equal parts leaves one part with no mismatch; each part has length >= floor(c/(m+1)) >= 8 because
+// c/(m+1) >= 16c/(c+16) >= 8 for c >= 16. Adapters are pure A/C/G/T, so the read window must be pure A/C/G/T too
+// (byte compare, as stock). Hence every matching pos appears as q - i for a read 8-mer at q equal to the adapter 8-mer
+// at i, and the smallest candidate that passes stock's own compare is stock's first matching pos.
+namespace {
+struct AdapterSeedIndex {
+    std::vector<int> start;              // 65537 CSR offsets by 2-bit-packed 8-mer
+    std::vector<uint32_t> ent;           // (adapter << 8) | offset
+    void build(const std::vector<const string*>& ad) {
+        start.assign(65537, 0);
+        std::vector<std::pair<int, uint32_t>> tmp;
+        for (size_t a = 0; a < ad.size(); a++) {
+            const string& s = *ad[a];
+            for (int i = 0; i + 8 <= (int)s.size() && i < 256; i++) {
+                int code = 0; bool ok = true;
+                for (int k = 0; k < 8; k++) {
+                    const char c = s[i + k]; int v = c == 'A' ? 0 : c == 'C' ? 1 : c == 'G' ? 2 : c == 'T' ? 3 : -1;
+                    if (v < 0) { ok = false; break; }
+                    code = (code << 2) | v;
+                }
+                if (ok) tmp.push_back(std::make_pair(code, (uint32_t)((a << 8) | (unsigned)i)));
+            }
+        }
+        for (auto& e : tmp) start[e.first + 1]++;
+        for (int k = 0; k < 65536; k++) start[k + 1] += start[k];
+        ent.resize(tmp.size());
+        std::vector<int> fill(start.begin(), start.end() - 1);
+        for (auto& e : tmp) ent[fill[e.first]++] = e.second;
+    }
+};
+// out[a] = ev1MatchAdapter(read, adapter a) for every a with active[a] and alen < rlen; others are left untouched.
+static void ev1MatchAllSeeded(const AdapterSeedIndex& ix, const std::vector<const string*>& ad, const std::vector<char>& active,
+                              const char* rdata, int rlen, short* out, std::vector<uint64_t>& cand) {
+    const int matchReq = 8;
+    cand.clear();
+    int code = 0, valid = 0;
+    for (int q = 0; q < rlen; q++) {
+        const char c = rdata[q]; int v = c == 'A' ? 0 : c == 'C' ? 1 : c == 'G' ? 2 : c == 'T' ? 3 : -1;
+        if (v < 0) { valid = 0; code = 0; continue; }
+        code = ((code << 2) | v) & 0xFFFF; valid++;
+        if (valid < 8) continue;
+        const int q0 = q - 7;                                   // window start
+        for (int e = ix.start[code], ee = ix.start[code + 1]; e < ee; e++) {
+            const uint32_t x = ix.ent[e]; const int a = (int)(x >> 8), i = (int)(x & 255);
+            const int pos = q0 - i;
+            if (pos < 0 || pos >= rlen - matchReq || !active[a]) continue;
+            cand.push_back(((uint64_t)a << 32) | (uint32_t)pos);
+        }
+    }
+    std::sort(cand.begin(), cand.end());
+    int done = -1;                                              // adapter already resolved for this read
+    for (size_t k = 0; k < cand.size(); k++) {
+        const int a = (int)(cand[k] >> 32), pos = (int)(uint32_t)cand[k];
+        if (a == done) continue;
+        if (k && cand[k] == cand[k - 1]) continue;
+        const string& s = *ad[a]; const int alen = (int)s.size(); const char* adata = s.c_str();
+        if (alen >= rlen) { done = a; continue; }               // stock skips adapters not shorter than the read
+        // stock's compare at this pos (identical to ev1MatchAdapter's inner loop)
+        const int cmplen = std::min(rlen - pos, alen);
+        const int allowedMismatch = cmplen / 16;
+        int mismatch = 0; bool matched = true;
+        for (int i = 0; i < cmplen; i++)
+            if (adata[i] != rdata[i + pos] && ++mismatch > allowedMismatch) { matched = false; break; }
+        if (matched) { out[a] = (short)mismatch; done = a; }
+    }
+}
 }
 
 Evaluator::Evaluator(Options* opt){
@@ -352,6 +425,10 @@ string Evaluator::checkKnownAdapters(Read** reads, long num) {
     std::vector<const string*> ad;
     for (map<string, string>::iterator it = knownAdapters.begin(); it != knownAdapters.end(); it++) ad.push_back(&it->first);
     const int NA = (int)ad.size();
+    // F17d: seeded exact matcher (see ev1MatchAllSeeded); FASTP_DISABLE_SEEDS=1 keeps the per-position scan
+    const bool useSeeds = getenv("FASTP_DISABLE_SEEDS") == NULL;
+    AdapterSeedIndex seedIx;
+    if (useSeeds) seedIx.build(ad);
     const int MAX_CHECK_READS = 100000;
     const int MAX_CHECK_BASES = MAX_CHECK_READS*1000;
     const int MAX_HIT = 1000;
@@ -375,13 +452,20 @@ string Evaluator::checkKnownAdapters(Read** reads, long num) {
         act.clear();
         for (int a = 0; a < NA; a++)
             if (!(curMaxCount > 20 && possibleCounts[a] < curMaxCount/10)) act.push_back(a);
-        if (c1 > b0 && !act.empty())
+        if (c1 > b0 && !act.empty()) {
+            std::vector<char> active(NA, 0);
+            for (size_t q = 0; q < act.size(); q++) active[act[q]] = 1;
             ev1ParallelFor(mOptions ? mOptions->thread : 1, c1 - b0, [&](int, long lo, long hi) {
+                std::vector<uint64_t> cand;
                 for (long k = lo; k < hi; k++) {
                     Read* r = reads[b0 + k];
                     const char* rdata = r->mSeq->c_str();
                     const int rlen = r->length();
                     short* out = &res[(size_t)k * NA];
+                    if (useSeeds) {
+                        ev1MatchAllSeeded(seedIx, ad, active, rdata, rlen, out, cand);   // F17d: same results
+                        continue;
+                    }
                     for (size_t q = 0; q < act.size(); q++) {
                         const int a = act[q];
                         const int alen = (int)ad[a]->length();
@@ -390,6 +474,7 @@ string Evaluator::checkKnownAdapters(Read** reads, long num) {
                     }
                 }
             });
+        }
         for (long i = b0; i < b1; i++) {
             Read* r = reads[i];
             int rlen = r->length();
