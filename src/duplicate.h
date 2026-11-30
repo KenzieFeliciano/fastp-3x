@@ -67,6 +67,13 @@ private:
     std::atomic<bool> mStream;
     std::atomic<long> mStored;            // reads/pairs stored before the switch
     uint8* mBits;                         // [2^29 bytes: buffer 0 | 2^29 bytes: buffer 1], allocated on the switch
+    // F17: the tables are allocated (not zeroed) on the switch and zeroed cooperatively in 8 MiB chunks by whichever
+    // workers store or drain next; no pack is applied before every chunk is zero (mTablesReady, release/acquire).
+    std::atomic<bool> mTablesReady;
+    std::atomic<long> mZeroNext;          // next chunk to claim
+    std::atomic<long> mZeroDone;          // chunks finished
+    std::atomic<long> mBpBase;            // first pack index after the switch (backpressure base)
+    bool helpZero();                      // zero unclaimed chunks; returns mTablesReady
     std::mutex mApplyMtx;                 // guards mNextApply, mStreamTotal, mStreamDups and the tables
     long mNextApply;
     uint64 mStreamTotal, mStreamDups;
@@ -75,6 +82,7 @@ private:
     struct D3Slot { std::atomic<uint32*> blk; int count; uint8 fmt; };   // fmt 1 = D2 block, 2 = plain [h0|h1]
     static const int D3_CH_BITS = 14;                 // 16384 packs per chunk
     static const long D3_MAX_CHUNKS = 1L << 17;      // 2^31 packs in all
+    static const long D3_ZERO_CHUNKS = 128;          // F17: 1 GiB of tables zeroed in 8 MiB chunks
     std::atomic<D3Slot*>* mChunks;
     std::mutex mChunkMtx;
     D3Slot* slot(long k);                             // creates the chunk if needed

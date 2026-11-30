@@ -86,9 +86,13 @@ Duplicate::Duplicate(Options* opt, bool deterministicPE) {
     }
     mMaxPack = -1;
     mNS = (mDeterministic && getenv("FASTP_DISABLE_D2") == NULL) ? mOptions->thread : 0;
-    // D3: stream after this many stored reads/pairs (FASTP_D3_AFTER overrides; FASTP_DISABLE_D3 keeps the end replay)
-    mStreamAfter = getenv("FASTP_DISABLE_D3") ? -1 : (getenv("FASTP_D3_AFTER") ? atol(getenv("FASTP_D3_AFTER")) : 0L);
+    // D3: stream after this many stored reads/pairs (FASTP_D3_AFTER overrides; FASTP_DISABLE_D3 keeps the end replay).
+    // F17: default 2^20. Below it the run keeps the end replay, whose storage is about 12-14 bytes per read/pair
+    // (about 14 MiB at the switch) instead of 1 GiB of tables, and skips the table setup that dominated small runs
+    // (r7: about 0.04 s of a 0.06 s one-read run). The switch is exact at any point (README "Exactness argument").
+    mStreamAfter = getenv("FASTP_DISABLE_D3") ? -1 : (getenv("FASTP_D3_AFTER") ? atol(getenv("FASTP_D3_AFTER")) : (1L << 20));
     mStream = false; mStored = 0; mBits = NULL; mNextApply = 0; mStreamTotal = 0; mStreamDups = 0;
+    mTablesReady = false; mZeroNext = 0; mZeroDone = 0; mBpBase = 0;
     mBackpressure = !mOptions->split.enabled && getenv("FASTP_DISABLE_D3_BP") == NULL;
     mMaxAhead = getenv("FASTP_D3_MAX_AHEAD") ? atol(getenv("FASTP_D3_MAX_AHEAD")) : 256;
     if (mMaxAhead < 2) mMaxAhead = 2;
@@ -102,7 +106,9 @@ Duplicate::Duplicate(Options* opt, bool deterministicPE) {
     // Bloom buffer in this constructor (same 1 GiB). Zeroing up front keeps 65,536 first-touch page faults out of the
     // in-order applier, whose stalls otherwise let packs run about 1,000 ahead and fill the writer's reorder ring.
     // The zeroing is split over mOptions->thread threads that are joined before returning.
-    if (mDeterministic && mStreamAfter >= 0) {
+    // F17: only when streaming starts with the first pack (FASTP_D3_AFTER=0, a test mode). With the default threshold
+    // the tables are made at the switch and zeroed cooperatively by the workers (helpZero) before any pack is applied.
+    if (mDeterministic && mStreamAfter == 0) {
         const size_t TB = (size_t)1 << 30;
         mBits = (uint8*)malloc(TB);
         if (!mBits) error_exit("Out of memory, failed to allocate the 1 GB duplication tables");
@@ -111,6 +117,8 @@ Duplicate::Duplicate(Options* opt, bool deterministicPE) {
         for (int t = 1; t < nt; t++) zt.emplace_back([this, t, nt, TB]() { memset(mBits + TB * t / nt, 0, TB * (t + 1) / nt - TB * t / nt); });
         memset(mBits, 0, TB / nt);
         for (auto& x : zt) x.join();
+        mZeroNext = D3_ZERO_CHUNKS; mZeroDone = D3_ZERO_CHUNKS;
+        mTablesReady = true;   // the joins above order every memset before any worker starts
     }
     mPackOffset = NULL; mFlag0 = NULL; mFlag1 = NULL; mTotalPairs = 0;
     mDetDups = 0; mBarCount = 0; mBarGen = 0;
@@ -323,21 +331,26 @@ void Duplicate::storePack(long k, uint32* h, int count) {
         stream = true;
     if (stream) {
         streamDrain();
-        const long ahead = k - mNextApplyA.load(std::memory_order_acquire);
+        const long ahead = k - mNextApplyA.load(std::memory_order_acquire);   // statistic: includes the pre-switch backlog
+        // F17: backpressure counts from the switch point. Packs stored before the switch (at most the threshold's worth,
+        // ~14 MiB of D2 blocks) are already in memory; holding every worker while one thread applies them stalled the
+        // pipeline (dev-DRR013828: 20 waits, 1.19 s of worker time). The oldest unapplied pack still never waits:
+        // waiting needs k > max(next, base) + maxAhead/2 >= next.
+        auto behind = [&]() { return k - std::max(mNextApplyA.load(std::memory_order_acquire), mBpBase.load(std::memory_order_acquire)); };
         long m = mStatMaxAhead.load(std::memory_order_relaxed);
         while (ahead > m && !mStatMaxAhead.compare_exchange_weak(m, ahead)) {}
-        if (mBackpressure && ahead > mMaxAhead) {
+        if (mBackpressure && behind() > mMaxAhead) {
             // The oldest unapplied pack is held by a worker that never waits here (its pack is not ahead of itself),
             // and packs are dealt or claimed in order, so the gap closes. Timed waits make missed wake-ups harmless.
             const auto t0 = std::chrono::steady_clock::now();
             mStatWaits++;
             std::unique_lock<std::mutex> lk(mWaitMtx);
-            while (k - mNextApplyA.load(std::memory_order_acquire) > mMaxAhead / 2) {
+            while (behind() > mMaxAhead / 2) {
                 // the waiter also drives the drain, so progress never depends on another store happening to drain
                 lk.unlock();
                 streamDrain();
                 lk.lock();
-                if (k - mNextApplyA.load(std::memory_order_acquire) <= mMaxAhead / 2) break;
+                if (behind() <= mMaxAhead / 2) break;
                 mWaitCV.wait_for(lk, std::chrono::milliseconds(5));
             }
             mStatWaitNs += (long)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
@@ -370,12 +383,38 @@ Duplicate::D3Slot* Duplicate::slot(long k) {
 }
 
 void Duplicate::enterStream() {
-    std::lock_guard<std::mutex> lk(mApplyMtx);
-    if (!mBits) {   // only when the tables were not made at construction (not expected: kept as a safe fallback)
-        mBits = (uint8*)calloc((size_t)1 << 30, 1);
-        if (!mBits) error_exit("Out of memory, failed to allocate the 1 GB duplication tables");
+    {
+        std::lock_guard<std::mutex> lk(mApplyMtx);
+        if (mStream.load(std::memory_order_relaxed))
+            return;                                  // another worker switched first
+        mBpBase.store(mMaxPack.load() + 1, std::memory_order_release);   // F17: backpressure counts from here
+        if (!mBits) {   // F17: allocated here, zeroed by helpZero() before any pack is applied
+            mBits = (uint8*)malloc((size_t)1 << 30);
+            if (!mBits) error_exit("Out of memory, failed to allocate the 1 GB duplication tables");
+        }
+        mStream.store(true, std::memory_order_release);   // publishes mBits to every thread that acquires mStream
     }
-    mStream.store(true, std::memory_order_release);
+    helpZero();
+}
+
+// F17: zero unclaimed 8 MiB chunks of the tables. Each finished chunk is counted with an acq_rel RMW on mZeroDone, so
+// the thread that counts the last chunk has every memset ordered before its release store of mTablesReady; appliers
+// acquire mTablesReady before touching the tables. Called only after mStream was acquired as true (mBits is set).
+bool Duplicate::helpZero() {
+    if (mTablesReady.load(std::memory_order_acquire))
+        return true;
+    const size_t CH = ((size_t)1 << 30) / D3_ZERO_CHUNKS;
+    for (long c; (c = mZeroNext.fetch_add(1, std::memory_order_relaxed)) < D3_ZERO_CHUNKS; ) {
+        memset(mBits + (size_t)c * CH, 0, CH);
+        if (mZeroDone.fetch_add(1, std::memory_order_acq_rel) + 1 == D3_ZERO_CHUNKS) {
+            mTablesReady.store(true, std::memory_order_release);
+            if (mBackpressure) {
+                std::lock_guard<std::mutex> lk(mWaitMtx);
+                mWaitCV.notify_all();
+            }
+        }
+    }
+    return mTablesReady.load(std::memory_order_acquire);
 }
 
 // Applies pack k to the tables in input order. Plain packs: reads in order. D2 blocks: per buffer, entries in shard
@@ -426,6 +465,11 @@ uint64 Duplicate::applyPackLocked(const uint32* blk, int count, int fmt) {
 // Applies every pack that is next in input order and already stored. Whoever holds the lock applies; a pack stored
 // while another thread applies is picked up by that thread's re-check, by the next store, or at the end phase.
 void Duplicate::streamDrain() {
+    // F17: no pack is applied before the tables are zero. A caller that finds chunks left zeroes them first; if others
+    // are still zeroing, it returns, and the thread that finishes the last chunk (or the next store/drain, or a waiting
+    // worker's next pass, or the end phase) applies.
+    if (!helpZero())
+        return;
     for (;;) {
         if (!mApplyMtx.try_lock())
             return;
@@ -475,6 +519,9 @@ void Duplicate::endPhase(int shard, int nshards) {
         // D3: every store has returned (barrier above), so all remaining packs are applied here in order.
         // Packs never stored (count 0) are skipped, as the end replay below skips them.
         if (shard == 0) {
+            // F17: every store has returned, so no chunk is in progress elsewhere; zero any that are left
+            while (!helpZero())
+                std::this_thread::yield();
             std::lock_guard<std::mutex> lk(mApplyMtx);
             const auto t0 = std::chrono::steady_clock::now();
             const long np = mMaxPack.load() + 1;
