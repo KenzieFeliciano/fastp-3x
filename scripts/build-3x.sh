@@ -10,5 +10,7 @@ for f in lib/adler32.c lib/arm/cpu_features.c lib/crc32.c lib/deflate_compress.c
   cc -std=c99 -DNDEBUG -O3 -g -I$V -c $V/$f -o obj/libdeflate/${f:t:r}.o
 done
 rm -f lib/libdeflate.a && ar rcs lib/libdeflate.a obj/libdeflate/*.o
+# the upstream Makefile does not list lib/libdeflate.a as a dependency of fastp: force the link
+rm -f fastp
 make -j8 CXX=c++ LIBRARY_DIRS=lib "$@"
 shasum -a 256 lib/libdeflate.a fastp
