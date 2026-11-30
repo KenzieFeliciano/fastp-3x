@@ -27,6 +27,9 @@
 
 #include <stdlib.h>	/* H8: malloc/free for the DNA-row precomputation */
 #include "deflate_compress.h"
+#ifdef H8C_STATS
+#include <stdio.h>
+#endif
 #include "deflate_constants.h"
 
 /******************************************************************************/
@@ -465,6 +468,12 @@ struct libdeflate_compressor {
 	/* H8: per-buffer DNA-row precomputation (level 4 greedy only) */
 	u8 *dr_buf;
 	size_t dr_cap;
+	/* H8c: running (EMA, 1/8 per block) DNA-search / long-match / DNA-insert counts across all
+	 * blocks this compressor has seen; they drive the ROWS/chains choice (speed only). */
+	u64 h8c_s, h8c_lg, h8c_ins;
+#ifdef H8C_STATS
+	u64 st_rows, st_chains, st_h3, st_flips, st_rows_b, st_chains_b;
+#endif
 
 	/* The compression level with which this compressor was created */
 	unsigned compression_level;
@@ -2567,6 +2576,32 @@ deflate_compress_greedy(struct libdeflate_compressor * restrict c,
 	 */
 	bool use_rows = false, rows_live = true;
 	u8 *dr_pk = NULL, *dr_vb = NULL;
+	/*
+	 * H8c: per-block choice between ROWS (H8) and the H6 chain search for
+	 * blocks that do not use hash3.  Both are exact and the conversions at
+	 * block boundaries are the ones H8 already uses for hash3 blocks, so the
+	 * choice changes speed only.  The next block's mode comes from a cost
+	 * model of the last block's counts (both modes observe the same counts):
+	 *   s   DNA searches (dr_vlen >= 4 at the search position)
+	 *   lg  of those, searches whose match is >= 16 long (ROWS: "ambiguous",
+	 *       slow path)
+	 *   ins A/C/G/T bytes inside matches (ROWS: row inserts, dearer than
+	 *       chain inserts)
+	 * ROWS when W_FAST*(s - lg) > W_AMB*lg + W_INS*ins.  The weights are the
+	 * measured per-event costs in ns (oracle split, 2026-11-29):
+	 * fast-path saving ~22, ambiguous penalty ~36, extra row insert ~1.7.
+	 * H8C_FORCE: 0 adaptive, 1 always ROWS (H8b), 2 always chains,
+	 * 3 alternate every block (conversion stress test).
+	 */
+#ifndef H8C_FORCE
+#define H8C_FORCE 0
+#endif
+	bool rows_pref = (H8C_FORCE != 2);
+#if H8C_FORCE == 0
+	if (c->h8c_s + c->h8c_ins >= 256)   /* carry the running estimate into this member */
+		rows_pref = 22 * (c->h8c_s - c->h8c_lg) > 36 * c->h8c_lg + 2 * c->h8c_ins;
+#endif
+	u64 blk_s = 0, blk_lg = 0, blk_ins = 0;
 
 	if (c->max_search_depth == 16 && nice_len >= 16 &&
 	    c->p.g.dr.ready == 1) {
@@ -2626,7 +2661,8 @@ deflate_compress_greedy(struct libdeflate_compressor * restrict c,
 		} else {
 			h3_live = false;
 		}
-		if (use_rows && (h3_live || (min_len == 4 && h3_min == 4)) &&
+		if (use_rows && (h3_live || (min_len == 4 && h3_min == 4) ||
+				 !rows_pref) &&
 		    rows_live) {
 			/* H8: CHAINS mode for this block */
 			dr_rows_to_chains(&c->p.g.hc_mf, &c->p.g.dr,
@@ -2719,7 +2755,7 @@ deflate_compress_greedy(struct libdeflate_compressor * restrict c,
 				 !should_end_block(&c->split_stats,
 						   in_block_begin, in_next, in_end));
 	
-		} else if (use_rows) {
+		} else if (use_rows && rows_pref) {
 			/* H8: ROWS mode */
 			if (!rows_live) {
 				dr_chains_to_rows(&c->p.g.hc_mf, &c->p.g.dr,
@@ -2735,6 +2771,7 @@ deflate_compress_greedy(struct libdeflate_compressor * restrict c,
 
 				adjust_max_and_nice_len(&max_len, &nice_len,
 							in_end - in_next);
+				const bool dna = dr_vlen(dr_vb, (size_t)(in_next - in)) >= 4;   /* H8c */
 				length = hc_dr_longest_match(
 							&c->p.g.hc_mf,
 							&c->p.g.dr,
@@ -2747,6 +2784,8 @@ deflate_compress_greedy(struct libdeflate_compressor * restrict c,
 							c->max_search_depth,
 							next_hashes,
 							&offset);
+				blk_s += dna;
+				blk_lg += dna && length >= 16;
 
 				if (length >= min_len &&
 				    (length > DEFLATE_MIN_MATCH_LEN ||
@@ -2754,6 +2793,7 @@ deflate_compress_greedy(struct libdeflate_compressor * restrict c,
 					/* Match found */
 					deflate_choose_match(c, length, offset, true,
 							     &seq);
+					blk_ins += dr_count_dna(dr_vb, (size_t)(in_next + 1 - in), length - 1);   /* H8c */
 					hc_dr_skip_bytes(&c->p.g.hc_mf,
 							 &c->p.g.dr,
 							 dr_pk, dr_vb, in,
@@ -2781,6 +2821,8 @@ deflate_compress_greedy(struct libdeflate_compressor * restrict c,
 	
 				adjust_max_and_nice_len(&max_len, &nice_len,
 							in_end - in_next);
+				const bool dna = use_rows &&
+					dr_vlen(dr_vb, (size_t)(in_next - in)) >= 4;   /* H8c */
 				length = hc_matchfinder_longest_match_fast(
 							&c->p.g.hc_mf,
 							&in_cur_base,
@@ -2791,6 +2833,8 @@ deflate_compress_greedy(struct libdeflate_compressor * restrict c,
 							c->max_search_depth,
 							next_hashes,
 							&offset);
+				blk_s += dna;
+				blk_lg += dna && length >= 16;
 	
 				if (length >= min_len &&
 				    (length > DEFLATE_MIN_MATCH_LEN ||
@@ -2798,6 +2842,8 @@ deflate_compress_greedy(struct libdeflate_compressor * restrict c,
 					/* Match found */
 					deflate_choose_match(c, length, offset, true,
 							     &seq);
+					if (use_rows)   /* H8c */
+						blk_ins += dr_count_dna(dr_vb, (size_t)(in_next + 1 - in), length - 1);
 					hc_matchfinder_skip_bytes_noh3(&c->p.g.hc_mf,
 								  &in_cur_base,
 								  in_next + 1,
@@ -2818,6 +2864,33 @@ deflate_compress_greedy(struct libdeflate_compressor * restrict c,
 						   in_block_begin, in_next, in_end));
 	
 		}
+		/* H8c: choose the next block's mode (speed only) */
+#ifdef H8C_STATS
+		if (use_rows) {
+			const bool h3b = h3_live || (min_len == 4 && h3_min == 4);
+			if (h3b) c->st_h3++; else if (rows_pref) { c->st_rows++; c->st_rows_b += in_next - in_block_begin; }
+			else { c->st_chains++; c->st_chains_b += in_next - in_block_begin; }
+		}
+		const bool h8c_prev = rows_pref;
+#endif
+		if (use_rows) {
+#if H8C_FORCE == 3
+			rows_pref = !rows_pref;
+#elif H8C_FORCE == 0
+			if (blk_s + blk_ins >= 256) {   /* tiny or hash3 blocks leave the estimate unchanged */
+				/* counts are the same whichever mode ran the block, so the
+				 * choice is a function of the data stream only */
+				c->h8c_s = c->h8c_s - (c->h8c_s >> 3) + blk_s;
+				c->h8c_lg = c->h8c_lg - (c->h8c_lg >> 3) + blk_lg;
+				c->h8c_ins = c->h8c_ins - (c->h8c_ins >> 3) + blk_ins;
+				rows_pref = 22 * (c->h8c_s - c->h8c_lg) > 36 * c->h8c_lg + 2 * c->h8c_ins;
+			}
+#endif
+			blk_s = blk_lg = blk_ins = 0;
+		}
+#ifdef H8C_STATS
+		c->st_flips += (h8c_prev != rows_pref);
+#endif
 		deflate_finish_block(c, os, in_block_begin,
 				     in_next - in_block_begin,
 				     c->p.g.sequences, in_next == in_end);
@@ -4142,6 +4215,10 @@ libdeflate_alloc_compressor_ex(int compression_level,
 	c->compression_level = compression_level;
 	c->dr_buf = NULL;
 	c->dr_cap = 0;
+	c->h8c_s = c->h8c_lg = c->h8c_ins = 0;   /* H8c */
+#ifdef H8C_STATS
+	c->st_rows = c->st_chains = c->st_h3 = c->st_flips = c->st_rows_b = c->st_chains_b = 0;
+#endif
 
 	/*
 	 * The higher the compression level, the more we should bother trying to
@@ -4301,6 +4378,11 @@ LIBDEFLATEAPI void
 libdeflate_free_compressor(struct libdeflate_compressor *c)
 {
 	if (c) {
+#ifdef H8C_STATS
+		fprintf(stderr, "H8C blocks rows %llu (%llu B) chains %llu (%llu B) h3 %llu flips %llu\n",
+			(unsigned long long)c->st_rows, (unsigned long long)c->st_rows_b, (unsigned long long)c->st_chains,
+			(unsigned long long)c->st_chains_b, (unsigned long long)c->st_h3, (unsigned long long)c->st_flips);
+#endif
 		free(c->dr_buf);	/* H8 */
 		libdeflate_aligned_free(c->free_func, c);
 	}

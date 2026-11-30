@@ -182,6 +182,27 @@ dr_vlen(const u8 *vb, size_t c)
 	return t < 16 ? t : 16;
 }
 
+/*
+ * H8c: number of A/C/G/T bytes among positions [a, a + n) (the dr_prep bitmap).
+ * Used only by the per-block ROWS/CHAINS cost model, which changes speed, never
+ * output.  dr_prep pads vb with 32 zero bytes, so the 8-byte loads stay in bounds.
+ */
+static forceinline u32
+dr_count_dna(const u8 *vb, size_t a, size_t n)
+{
+	u32 c = 0;
+
+	while (n) {
+		const u32 k = n < 56 ? (u32)n : 56;
+		const u64 w = get_unaligned_le64(vb + (a >> 3)) >> (a & 7);
+
+		c += (u32)__builtin_popcountll(w & (((u64)1 << k) - 1));
+		a += k;
+		n -= k;
+	}
+	return c;
+}
+
 static forceinline u32
 dr_rbit32(u32 v)
 {
