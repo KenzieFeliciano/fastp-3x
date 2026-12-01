@@ -2,6 +2,7 @@
 #include "matcher.h"
 #include "simd.h"
 #include <climits>
+#include <cstring>
 #include <vector>
 
 // F17c: exact replacement for stock's one-gap search loops in trimBySequence.
@@ -38,6 +39,131 @@ static int firstOneGapMatch(const char* ins, const char* nor, int cBase, int cCa
     }
     return -1;
 }
+
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#define FASTP_AT_NEON 1
+#endif
+
+#ifdef FASTP_AT_NEON
+// F21: firstOneGapMatch for cmax <= 112 with 16-lane int8 vectors; same result. With
+//   e1[j] = ins[j] != nor[j], e2[j] = ins[j+1] != nor[j] (j = 0 .. cmax-1; ins is read up to index cmax, nor up to
+//   cmax-1, exactly the bytes firstOneGapMatch reads) and inclusive scans Pi[j] = e1[0..j], Si[j] = e2[0..j]:
+//   P(i) = Pi[i-1], S(i) = Si[i-1], so P(i) - S(i) = Di[i-1] with Di = Pi - Si, and
+//   M[c] = min_{1<=i<=c-1} (P(i) - S(i)) = Mi[c-2] with Mi the inclusive prefix minimum of Di.
+// Match at c (2 <= c <= cmax) iff Si[c-1] + Mi[c-2] <= c/8 - 1. All values lie in [-112, 113]: int8 is exact.
+// The scalar pos loop visits c(pos) = min(cBase - pos, cCap) for pos = 0 .. posEnd-1, which is cmax at pos 0 and,
+// below cmax, each c > cBase - posEnd once, at pos = cBase - c, in decreasing order. So the first matching pos
+// belongs to the largest matching c among cmax and (max(2, cBase - posEnd + 1) .. cmax - 1).
+#define FASTP_FOGM_VMAX 112
+static inline int8x16_t fogmScanAdd(int8x16_t x) {
+    const int8x16_t z = vdupq_n_s8(0);
+    x = vaddq_s8(x, vextq_s8(z, x, 15));
+    x = vaddq_s8(x, vextq_s8(z, x, 14));
+    x = vaddq_s8(x, vextq_s8(z, x, 12));
+    x = vaddq_s8(x, vextq_s8(z, x, 8));
+    return x;
+}
+static inline int8x16_t fogmScanMin(int8x16_t x) {
+    const int8x16_t inf = vdupq_n_s8(127);
+    x = vminq_s8(x, vextq_s8(inf, x, 15));
+    x = vminq_s8(x, vextq_s8(inf, x, 14));
+    x = vminq_s8(x, vextq_s8(inf, x, 12));
+    x = vminq_s8(x, vextq_s8(inf, x, 8));
+    return x;
+}
+static int firstOneGapMatchV(const char* ins, const char* nor, int cBase, int cCap, int posEnd) {
+    if (posEnd <= 0) return -1;
+    const int cmax = std::min(cBase, cCap);
+    if (cmax < 2) return -1;
+    if (cmax > FASTP_FOGM_VMAX) return firstOneGapMatch(ins, nor, cBase, cCap, posEnd);
+    const int nch = (cmax + 15) >> 4;
+    // padded copies (bytes past the read ones only reach lanes j >= cmax, which no c uses)
+    alignas(16) uint8_t ib[FASTP_FOGM_VMAX + 32], nb[FASTP_FOGM_VMAX + 32];
+    memcpy(ib, ins, cmax + 1);
+    memset(ib + cmax + 1, 0, 31);
+    memcpy(nb, nor, cmax);
+    memset(nb + cmax, 0, 32);
+    alignas(16) int8_t Si[FASTP_FOGM_VMAX + 32], Mi[FASTP_FOGM_VMAX + 32];
+    vst1q_s8(Si + 16 * nch, vdupq_n_s8(0));   // read (masked) by the last chunk of the second pass
+    vst1q_s8(Mi + 16 * nch, vdupq_n_s8(0));
+    int8x16_t cP = vdupq_n_s8(0), cS = vdupq_n_s8(0), cM = vdupq_n_s8(127);
+    for (int t = 0; t < nch; t++) {
+        const uint8x16_t n = vld1q_u8(nb + 16 * t);
+        const int8x16_t e1 = vreinterpretq_s8_u8(vshrq_n_u8(vmvnq_u8(vceqq_u8(vld1q_u8(ib + 16 * t), n)), 7));
+        const int8x16_t e2 = vreinterpretq_s8_u8(vshrq_n_u8(vmvnq_u8(vceqq_u8(vld1q_u8(ib + 16 * t + 1), n)), 7));
+        const int8x16_t p = vaddq_s8(fogmScanAdd(e1), cP);
+        const int8x16_t s = vaddq_s8(fogmScanAdd(e2), cS);
+        const int8x16_t m = vminq_s8(fogmScanMin(vsubq_s8(p, s)), cM);
+        vst1q_s8(Si + 16 * t, s);
+        vst1q_s8(Mi + 16 * t, m);
+        cP = vdupq_laneq_s8(p, 15); cS = vdupq_laneq_s8(s, 15); cM = vdupq_laneq_s8(m, 15);
+    }
+    // c = 2 + j for lane j of chunk u (j = 16u + lane): needs Si[j + 1] and Mi[j]
+    const int lo = std::max(2, cBase - posEnd + 1);
+    static const int8_t IOTA[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    const int8x16_t iota = vld1q_s8(IOTA);
+    for (int u = (cmax - 2) >> 4; u >= 0; u--) {
+        const int8x16_t c = vaddq_s8(iota, vdupq_n_s8((int8_t)(16 * u + 2)));
+        const int8x16_t thr = vsubq_s8(vshrq_n_s8(c, 3), vdupq_n_s8(1));
+        const int8x16_t v = vaddq_s8(vld1q_s8(Si + 16 * u + 1), vld1q_s8(Mi + 16 * u));
+        uint8x16_t ok = vcleq_s8(v, thr);
+        // eligible: c == cmax, or lo <= c < cmax
+        const uint8x16_t el = vorrq_u8(vceqq_s8(c, vdupq_n_s8((int8_t)cmax)),
+                                       vandq_u8(vcgeq_s8(c, vdupq_n_s8((int8_t)lo)), vcltq_s8(c, vdupq_n_s8((int8_t)cmax))));
+        ok = vandq_u8(ok, el);
+        const uint64_t bits = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(ok), 4)), 0);
+        if (bits) {
+            const int lane = (63 - __builtin_clzll(bits)) >> 2;
+            const int cs = 16 * u + 2 + lane;
+            return cs == cmax ? 0 : cBase - cs;
+        }
+    }
+    return -1;
+}
+
+// F21: hamming-phase reject filter. firstHammingMatch returns stock's first pos in [start, end) whose
+// countMismatchesBounded(adata + so, rdata + so + pos, cmplen - so, cmplen/8) <= cmplen/8 (cmplen = min(rlen - pos,
+// alen), so = max(0, -pos)), or INT_MIN. The mismatches among the first min(16, cmplen - so) compared bytes are a
+// lower bound of the full count, so a position is rejected exactly when that bound already exceeds cmplen/8; any
+// other position is decided by the unchanged countMismatchesBounded call.
+#define FASTP_HAM_VMAX 1024
+static int firstHammingMatch(const char* rdata, int rlen, const char* adata, int alen, int start, int end) {
+    if (rlen > FASTP_HAM_VMAX || alen > FASTP_HAM_VMAX || start < -16) {
+        for (int pos = start; pos < end; pos++) {
+            const int cmplen = std::min(rlen - pos, alen), so = std::max(0, -pos);
+            if (fastp_simd::countMismatchesBounded(adata + so, rdata + so + pos, cmplen - so, cmplen / 8) <= cmplen / 8)
+                return pos;
+        }
+        return INT_MIN;
+    }
+    alignas(16) uint8_t rb[FASTP_HAM_VMAX + 32], ab[FASTP_HAM_VMAX + 32];
+    memcpy(rb, rdata, rlen);
+    memset(rb + rlen, 0, 32);
+    memcpy(ab, adata, alen);
+    memset(ab + alen, 0, 32);
+    static const uint8_t IOTA[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    const uint8x16_t iota = vld1q_u8(IOTA);
+    const uint8x16_t a0 = vld1q_u8(ab);
+    for (int pos = start; pos < end; pos++) {
+        const int cmplen = std::min(rlen - pos, alen), so = std::max(0, -pos);
+        const int n = cmplen - so, allowed = cmplen / 8;
+        if (n > 0 && pos + so >= 0 && pos + so + 16 <= rlen + 32) {
+            const uint8x16_t a = so ? vld1q_u8(ab + so) : a0;
+            const uint8x16_t live = vcltq_u8(iota, vdupq_n_u8((uint8_t)std::min(n, 16)));
+            const uint8x16_t ne = vbicq_u8(live, vceqq_u8(a, vld1q_u8(rb + pos + so)));
+            if ((int)vaddvq_u8(vshrq_n_u8(ne, 7)) > allowed)
+                continue;
+        }
+        if (fastp_simd::countMismatchesBounded(adata + so, rdata + so + pos, cmplen - so, allowed) <= allowed)
+            return pos;
+    }
+    return INT_MIN;
+}
+#define FASTP_FOGM firstOneGapMatchV
+#else
+#define FASTP_FOGM firstOneGapMatch
+#endif
 
 AdapterTrimmer::AdapterTrimmer(){
 }
@@ -121,6 +247,13 @@ bool AdapterTrimmer::trimBySequence(Read* r, FilterResult* fr, string& adapterse
         start = -2;
     // we start from negative numbers since the Illumina adapter dimer usually have the first A skipped as A-tailing
     // try exact match with hamming distance (no insertion of deletion)
+#ifdef FASTP_AT_NEON
+    // F21: same first pos as the loop below (allowOneMismatchForEach == 8), with a vector reject filter
+    {
+        const int p = firstHammingMatch(rdata, rlen, adata, alen, start, rlen - matchReq);
+        if (p != INT_MIN) { pos = p; found = true; }
+    }
+#else
     for(pos = start; pos<rlen-matchReq; pos++) {
         int cmplen = min(rlen - pos, alen);
         int allowedMismatch = cmplen/allowOneMismatchForEach;
@@ -135,6 +268,7 @@ bool AdapterTrimmer::trimBySequence(Read* r, FilterResult* fr, string& adapterse
         }
 
     }
+#endif
 
     // if failed to exact match, we try one gap
     // to lower computational cost, we only allow one gap, and it's much enough for short reads
@@ -144,7 +278,7 @@ bool AdapterTrimmer::trimBySequence(Read* r, FilterResult* fr, string& adapterse
         // F17c: same result and pos as stock's loop over Matcher::matchWithOneInsertion(rdata, adata,
         // min(rlen - pos - 1, alen), cmplen/8 - 1) for pos < rlen - matchReq - 1 (see firstOneGapMatch)
         static_assert(sizeof(int) >= 4, "");
-        const int p = firstOneGapMatch(rdata, adata, rlen - 1, alen, rlen - matchReq - 1);
+        const int p = FASTP_FOGM(rdata, adata, rlen - 1, alen, rlen - matchReq - 1);
         if (p >= 0) {
             pos = p;
             found = true;
@@ -158,7 +292,7 @@ bool AdapterTrimmer::trimBySequence(Read* r, FilterResult* fr, string& adapterse
     if(!found) {
         // F17c: same result and pos as stock's loop over Matcher::matchWithOneInsertion(adata, rdata,
         // min(rlen - pos, alen - 1), cmplen/8 - 1) for pos < rlen - matchReq
-        const int p = firstOneGapMatch(adata, rdata, rlen, alen - 1, rlen - matchReq);
+        const int p = FASTP_FOGM(adata, rdata, rlen, alen - 1, rlen - matchReq);
         if (p >= 0) {
             pos = p;
             found = true;
