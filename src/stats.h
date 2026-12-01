@@ -28,6 +28,11 @@ public:
     // by default the qualified qual score is Q20 ('5')
     void statRead(Read* r);
     void statReadRaw(const char* seq, const char* qual, int len);
+    // F20: the bases and qualities of the read most recently counted by statRead/statReadRaw when it took the T2
+    // path: the batch row it was copied to, which nothing changes until the next statRead/statReadRaw on this
+    // object (t2Flush only writes padding behind each row's last 16-byte vector). NULL when it took the E1 loop.
+    const char* lastSeq() const { return mLastSeq; }
+    const char* lastQual() const { return mLastQual; }
     void statReadImpl(const char* seqstr, const char* qualstr, int len, Read* r);
 
     static Stats* merge(vector<Stats*>& list);
@@ -151,6 +156,8 @@ private:
     uint8_t mT2QSeen[256];  // quality bytes met so far by the byte-by-byte path
     uint32_t* mT2Q2;        // four tables of staged pair cells (4096) and per-byte cells (256), folded into mBaseQualHistogram
     uint64_t mT2Q2Pending;  // upper bound of the increments since the last fold
+    const char* mLastSeq;   // F20: see lastSeq()
+    const char* mLastQual;
     void t2Alloc(int cap);
     void t2Insert(const char* seq, const char* qual, int len);
     void t2Flush();

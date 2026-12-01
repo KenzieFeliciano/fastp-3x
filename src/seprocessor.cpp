@@ -29,6 +29,7 @@ SingleEndProcessor::SingleEndProcessor(Options* opt){
         mDuplicate = new Duplicate(mOptions, !mOptions->duplicate.dedup && !getenv("FASTP_DISABLE_DETDUP"));
     }
     mDetDup = mDuplicate && mDuplicate->deterministic();
+    mDeltaStats = false;
 
     mPackReadCounter = 0;
     mPackProcessedCounter = 0;
@@ -89,6 +90,14 @@ bool SingleEndProcessor::process(){
         configs[t] = new ThreadConfig(mOptions, t, false);
         configs[t]->setInputList(mInputLists[t]);
         initConfig(configs[t]);
+    }
+
+    // F20: the only part of a read's statistics that depends on more than its bases and qualities is the
+    // overrepresentation sampling (every N-th read of each Stats object), so delta statistics require it off
+    mDeltaStats = !mOptions->overRepAnalysis.enabled && !getenv("FASTP_DISABLE_DELTA_STATS");
+    if (mDeltaStats) {
+        for (int t = 0; t < mOptions->thread; t++)
+            mCorr1.push_back(new Stats(mOptions, false));
     }
 
     // F14: AW1 for this run's gzip pwrite writers, enabled before any worker starts; drained by the loop below
@@ -156,7 +165,16 @@ bool SingleEndProcessor::process(){
         filterResults.push_back(configs[t]->getFilterResult());
     }
     Stats* finalPreStats = Stats::merge(preStats);
-    Stats* finalPostStats = Stats::merge(postStats);
+    Stats* finalPostStats = mDeltaStats ? Stats::mergeFullBuffer(postStats) : Stats::merge(postStats);
+    if (mDeltaStats) {
+        // F20: post = pre + extra - corrections (all integer counters are sums over reads), exactly as paired-end
+        Stats* corr = Stats::mergeFullBuffer(mCorr1);
+        Stats* d = Stats::combineDelta(finalPreStats, finalPostStats, corr);
+        delete finalPostStats; delete corr;
+        finalPostStats = d;
+        for (size_t t = 0; t < mCorr1.size(); t++) delete mCorr1[t];
+        mCorr1.clear();
+    }
     FilterResult* finalFilterResult = FilterResult::merge(filterResults);
 
     // read filter results to the first thread's
@@ -233,13 +251,30 @@ bool SingleEndProcessor::processSingleEnd(ReadPack* pack, ThreadConfig* config, 
     uint32* detHash = mDetDup ? new uint32[2 * (size_t)pack->count + 1] : NULL;
 
     int readPassed = 0;
+    // F20: per-thread corrections of the delta statistics (NULL: post-filter statistics counted directly)
+    Stats* const corr = mDeltaStats ? mCorr1[tid] : NULL;
+    Stats* const pre = config->getPreStats1();
+    static thread_local std::string snapS, snapQ;
+    std::string& sS = snapS;   // one thread-local lookup per pack
+    std::string& sQ = snapQ;
     for(int p=0;p<pack->count;p++){
 
         // original read1
         Read* or1 = pack->data[p];
 
         // stats the original read before trimming
-        config->getPreStats1()->statRead(or1);
+        pre->statRead(or1);
+        // F20: snapshot of the bases and qualities the pre-filter statistics just counted (later steps may
+        // shorten or change this Read in place): the T2 batch row they were copied to, or else a copy. A Read
+        // whose quality and sequence lengths differ keeps the unchanged post-filter statRead.
+        const int L0 = or1->length();
+        const bool delta = corr && or1->mQuality->size() == (size_t)L0;
+        const char* s0 = NULL;
+        const char* q0 = NULL;
+        if (delta) {
+            s0 = pre->lastSeq(); q0 = pre->lastQual();
+            if (!s0) { sS.assign(*or1->mSeq); sQ.assign(*or1->mQuality); s0 = sS.data(); q0 = sQ.data(); }
+        }
 
         // handling the duplication profiling
         bool dedupOut = false;
@@ -254,6 +289,8 @@ bool SingleEndProcessor::processSingleEnd(ReadPack* pack, ThreadConfig* config, 
 
         // filter by index
         if(mOptions->indexFilter.enabled && mFilter->filterByIndex(or1)) {
+            // F20: no post-filter record: subtract the read in full
+            if (delta) corr->statReadRaw(s0, q0, L0);
             recycleToPool(tid, or1);
             continue;
         }
@@ -312,17 +349,38 @@ bool SingleEndProcessor::processSingleEnd(ReadPack* pack, ThreadConfig* config, 
 
         config->addFilterResult(result, 1);
 
+        bool posted = false;   // F20: the read has a post-filter record
         if(!dedupOut) {
             if( r1 != NULL &&  result == PASS_FILTER) {
                 r1->appendToString(&outstr);
 
                 // stats the read after filtering
-                config->getPostStats1()->statRead(r1);
+                if (delta) {
+                    // F20: a final read that is a prefix of the original only loses its tail; any other final
+                    // read is counted by statRead after the original is subtracted in full
+                    const int len = r1->length();
+                    if (len <= L0 && r1->mQuality->size() == (size_t)len
+                        && memcmp(r1->mSeq->data(), s0, len) == 0
+                        && memcmp(r1->mQuality->data(), q0, len) == 0) {
+                        if (len < L0)
+                            corr->statRaw(s0, q0, L0, len, false);
+                    } else {
+                        corr->statReadRaw(s0, q0, L0);
+                        config->getPostStats1()->statRead(r1);
+                    }
+                } else {
+                    config->getPostStats1()->statRead(r1);
+                }
+                posted = true;
                 readPassed++;
             } else if(mFailedWriter) {
                 or1->appendToStringWithTag(&failedOut, FAILED_TYPES[result]);
             }
         }
+        // F20: no post-filter record (filtered, or removed by --dedup): subtract the read in full (statReadRaw adds
+        // exactly what statRaw(s, q, L, 0, true) adds; overrepresentation analysis is off under delta statistics)
+        if (delta && !posted)
+            corr->statReadRaw(s0, q0, L0);
 
         recycleToPool(tid, or1);
         // if no trimming applied, r1 should be identical to or1

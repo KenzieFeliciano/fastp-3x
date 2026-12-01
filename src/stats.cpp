@@ -60,6 +60,8 @@ Stats::Stats(Options* opt, bool isRead2, int guessedCycles, int bufferMargin){
     memset(mQualHistSplit, 0, sizeof(mQualHistSplit));
 
     mT2Seq = NULL;
+    mLastSeq = NULL;
+    mLastQual = NULL;
     mT2Qual = NULL;
     mT2Len = NULL;
     mT2Rows = 0;
@@ -407,6 +409,8 @@ inline void Stats::t2Insert(const char* seq, const char* qual, int len) {
         }
     }
     mT2Len[row] = len;
+    mLastSeq = (const char*)(mT2Seq + (size_t)row * mT2Stride);
+    mLastQual = (const char*)(mT2Qual + (size_t)row * mT2Stride);
     if(len > mT2MaxLen) mT2MaxLen = len;
     if(len < mT2MinLen) mT2MinLen = len;
     mT2Bases += len;
@@ -841,6 +845,8 @@ inline void Stats::statReadImpl(const char* seqstr, const char* qualstr, int len
     if(mBufLen < len) {
         extendBuffer(max(len + 100, (int)(len * 1.5)));
     }
+    mLastSeq = NULL;
+    mLastQual = NULL;
 
     // candidate: the 5-mer ending at i is counted iff i >= 4 and bases i-4..i are all A/C/G/T (the
     // original incremental/recompute branches compute exactly this); a run counter of consecutive

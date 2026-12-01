@@ -49,6 +49,10 @@ private:
     WriterThread* mFailedWriter;
     Duplicate* mDuplicate;
     bool mDetDup;   // F14: deterministic (input-order) duplication, as in the paired-end candidate
+    // F20: delta statistics, as in the paired-end candidate: post-filter statistics = pre-filter statistics
+    // minus, per thread, the removed tail of a shortened read or the whole of a read without a post-filter record
+    bool mDeltaStats;
+    vector<Stats*> mCorr1;
     SingleProducerSingleConsumerList<ReadPack*>** mInputLists;
     size_t mPackReadCounter;
     alignas(128) atomic_long mPackProcessedCounter;
