@@ -30,6 +30,7 @@ SingleEndProcessor::SingleEndProcessor(Options* opt){
     }
     mDetDup = mDuplicate && mDuplicate->deterministic();
     mDeltaStats = false;
+    mRawFast = false;
 
     mPackReadCounter = 0;
     mPackProcessedCounter = 0;
@@ -48,6 +49,7 @@ SingleEndProcessor::~SingleEndProcessor() {
         mReadPool = NULL;
     }
     delete[] mInputLists;
+    for (auto& b : mRawFree) free(b.first);
 }
 
 void SingleEndProcessor::initOutput() {
@@ -99,6 +101,25 @@ bool SingleEndProcessor::process(){
         for (int t = 0; t < mOptions->thread; t++)
             mCorr1.push_back(new Stats(mOptions, false));
     }
+    // F22: exactly the option set for which processRawLoop() performs every step of the per-read loop in
+    // processSingleEnd(); any other configuration keeps the unchanged loop and the unchanged reader. Steps the set
+    // keeps: pre-filter statistics, deterministic duplication hashing, polyG tail trimming, adapter trimming by
+    // sequence, the filters except low complexity, delta post-filter statistics and the main output.
+    mRawFast = mDeltaStats && !mOptions->phred64
+        && (mDuplicate == NULL || mDetDup) && !mOptions->duplicate.dedup
+        && !mOptions->indexFilter.enabled && !mOptions->fixMGI && !mOptions->umi.enabled
+        && mOptions->trim.front1 == 0 && mOptions->trim.tail1 == 0
+        && !mOptions->qualityCut.enabledFront && !mOptions->qualityCut.enabledTail && !mOptions->qualityCut.enabledRight
+        && !mOptions->polyXTrim.enabled
+        // adapter.hasFasta is left uninitialized by the baseline when no adapter FASTA is given; the loop then calls
+        // trimByMultiSequences() with an empty list, which does nothing (same condition as paired-end F1)
+        && mOptions->adapter.seqsInFasta.empty()
+        && mOptions->trim.maxLen1 <= 0
+        && !mOptions->overRepAnalysis.enabled && !mOptions->complexityFilter.enabled
+        && !mOptions->outputToSTDOUT && !mOptions->split.enabled && !mOptions->split.byFileLines
+        && !_DEBUG
+        && mLeftWriter && !mFailedWriter
+        && !getenv("FASTP_DISABLE_F22");
 
     // F14: AW1 for this run's gzip pwrite writers, enabled before any worker starts; drained by the loop below
     std::vector<WriterThread*> awWriters;
@@ -151,6 +172,9 @@ bool SingleEndProcessor::process(){
         if(failedWriterThread)
             failedWriterThread->join();
     }
+
+    if (getenv("FASTP_F22_STATS"))
+        fprintf(stderr, "F22: rawFast=%d raw packs %ld general packs %ld\n", (int)mRawFast, mF22RawPacks.load(), mF22GeneralPacks.load());
 
     if(mOptions->verbose)
         loginfo("start to generate reports\n");
@@ -242,15 +266,159 @@ void SingleEndProcessor::recycleToPool(int tid, Read* r) {
         delete r;
 }
 
+void SingleEndProcessor::takeRaw(char*& raw, size_t& cap) {
+    {
+        std::lock_guard<std::mutex> lk(mRawMtx);
+        if (!mRawFree.empty()) {
+            raw = mRawFree.back().first;
+            cap = mRawFree.back().second;
+            mRawFree.pop_back();
+            return;
+        }
+    }
+    cap = (size_t)1 << 19;
+    raw = (char*)malloc(cap);
+    if (!raw) { cerr << "out of memory" << endl; exit(-1); }
+}
+
+void SingleEndProcessor::giveRaw(char* raw, size_t cap) {
+    if (!raw) return;
+    std::lock_guard<std::mutex> lk(mRawMtx);
+    mRawFree.push_back(std::make_pair(raw, cap));
+}
+
+// F22: builds exactly the strings read()'s whole-record fast path assigns: name, sequence, strand, quality
+void SingleEndProcessor::materializePack(ReadPack* pack) {
+    for (int i = 0; i < pack->count; i++) {
+        if (pack->data[i]) continue;
+        const uint32_t* r = pack->recs + 4 * (size_t)i;
+        const char* b = pack->raw + r[0];
+        const size_t l0 = r[1], l1 = r[2], l2 = r[3];
+        Read* rd = new Read(new string(), new string(), new string(), new string(), false);
+        rd->mName->assign(b, l0);
+        rd->mSeq->assign(b + l0 + 1, l1);
+        rd->mStrand->assign(b + l0 + 1 + l1 + 1, l2);
+        rd->mQuality->assign(b + l0 + 1 + l1 + 1 + l2 + 1, l1);
+        pack->data[i] = rd;
+    }
+}
+
+// F22: the per-read loop of processSingleEnd() for packs of raw-text records under the option set of mRawFast.
+// With those options a read is only ever shortened at its tail (polyG, adapter), so the final read is a prefix of
+// its raw sequence and quality and no Read object is needed. Every step below is the corresponding statement of the
+// general loop, in the same order per Stats / FilterResult object; steps that the option set disables are omitted.
+void SingleEndProcessor::processRawLoop(ReadPack* pack, ThreadConfig* config, int tid, string& outstr, uint32* detHash,
+                                        int& readPassed) {
+    Stats* const pre = config->getPreStats1();
+    Stats* const corr = mCorr1[tid];
+    FilterResult* const fr = config->getFilterResult();
+    const bool adapterEnabled = mOptions->adapter.enabled;
+    const bool hasSeqR1 = mOptions->adapter.hasSeqR1;
+    const bool polyG = mOptions->polyGTrim.enabled;
+    const int polyGMinLen = mOptions->polyGTrim.minLen;
+    const int dimerMaxLen = mOptions->adapter.dimerMaxLen;
+    // a pending run of consecutive unchanged records (contiguous in the pack's raw text), appended at once
+    const char* run = NULL; size_t runLen = 0;
+    const int count = pack->count;
+    const uint32_t* rr = pack->recs;
+    for (int p = 0; p < count; p++, rr += 4) {
+        // name b (n bytes), sequence s and quality q (L bytes), strand st (t bytes); raw record text is
+        // "name\nseq\nstrand\nqual\n", otherwise the Read's strings
+        const char *b, *s, *st, *q;
+        size_t n, t;
+        int L;
+        const bool raw = rr[1] != UINT32_MAX;
+        if (raw) {
+            b = pack->raw + rr[0]; n = rr[1]; L = (int)rr[2]; t = rr[3];
+            s = b + n + 1; st = s + L + 1; q = st + t + 1;
+        } else {
+            const Read* r = pack->data[p];
+            b = r->mName->data(); n = r->mName->size(); s = r->mSeq->data(); L = (int)r->mSeq->size();
+            st = r->mStrand->data(); t = r->mStrand->size(); q = r->mQuality->data();
+        }
+
+        // stats the original read before trimming
+        pre->statReadRaw(s, q, L);
+
+        // handling the duplication profiling
+        if (mDetDup)
+            mDuplicate->hashReadFastRaw(s, L, &detHash[p], &detHash[count + p]);
+
+        int len = L;
+        if (polyG)
+            len = PolyX::polyGTrimmedLen(s, L, polyGMinLen);
+
+        bool isAdapterDimer = false;
+        if (adapterEnabled) {
+            bool trimmed = false;
+            if (hasSeqR1)
+                trimmed = AdapterTrimmer::trimBySequenceRaw(s, len, fr, mOptions->adapter.sequence, false);
+            if (trimmed)
+                fr->incTrimmedAdapterRead(1);
+            if (trimmed && len <= dimerMaxLen)
+                isAdapterDimer = true;
+        }
+
+        int result = mFilter->passFilterRaw(s, q, len);
+        if (isAdapterDimer)
+            result = FAIL_ADAPTER_DIMER;
+        config->addFilterResult(result, 1);
+
+        if (result == PASS_FILTER) {
+            if (raw && len == L) {
+                const size_t sz = n + 1 + (size_t)L + 1 + t + 1 + (size_t)L + 1;
+                if (run && run + runLen == b) runLen += sz;
+                else { if (runLen) outstr.append(run, runLen); run = b; runLen = sz; }
+            } else {
+                if (runLen) { outstr.append(run, runLen); runLen = 0; }
+                run = NULL;
+                const size_t old = outstr.size();
+                outstr.resize(old + n + (size_t)len + t + (size_t)len + 4);
+                char* d = &outstr[old];
+                memcpy(d, b, n); d += n; *d++ = '\n';
+                memcpy(d, s, len); d += len; *d++ = '\n';
+                memcpy(d, st, t); d += t; *d++ = '\n';
+                memcpy(d, q, len); d += len; *d++ = '\n';
+            }
+            // delta statistics: the final read is a prefix of the original; a proper one loses its tail
+            if (len < L)
+                corr->statRaw(s, q, L, len, false);
+            readPassed++;
+        } else {
+            // no post-filter record: subtract the read in full
+            corr->statReadRaw(s, q, L);
+        }
+        if (!raw) { recycleToPool(tid, pack->data[p]); pack->data[p] = NULL; }
+    }
+    if (runLen) outstr.append(run, runLen);
+}
+
 bool SingleEndProcessor::processSingleEnd(ReadPack* pack, ThreadConfig* config, long packIndex){
     // build output on stack strings, move to heap only when handing off to writers
     string outstr, failedOut;
-    outstr.reserve(pack->count * 320);
+    // F22: from the input record bytes the reader counted (outputs are at most that unless reads grow)
+    outstr.reserve(pack->bytes ? pack->bytes + 64 : pack->count * 320);
     int tid = config->getThreadId();
     // F14: per-pack (h0, h1) of every original read, in pack order; ownership passes to storePack()
     uint32* detHash = mDetDup ? new uint32[2 * (size_t)pack->count + 1] : NULL;
 
     int readPassed = 0;
+    // F22: raw-text pack under the raw option set; a Read whose quality and sequence lengths differ (not produced
+    // by the reader's fast path) keeps the general loop, for which the raw records become Read objects
+    bool rawFast = mRawFast && pack->recs;
+    if (rawFast) {
+        for (int i = 0; i < pack->count; i++) {
+            if (pack->recs[4 * (size_t)i + 1] != UINT32_MAX) continue;
+            const Read* r = pack->data[i];
+            if (!r || r->mQuality->size() != r->mSeq->size() || r->mSeq->size() > (size_t)INT32_MAX) { rawFast = false; break; }
+        }
+    }
+    (rawFast ? mF22RawPacks : mF22GeneralPacks).fetch_add(1, std::memory_order_relaxed);
+    if (rawFast)
+        processRawLoop(pack, config, tid, outstr, detHash, readPassed);
+    else if (pack->recs)
+        materializePack(pack);
+    if (!rawFast) {
     // F20: per-thread corrections of the delta statistics (NULL: post-filter statistics counted directly)
     Stats* const corr = mDeltaStats ? mCorr1[tid] : NULL;
     Stats* const pre = config->getPreStats1();
@@ -387,6 +555,7 @@ bool SingleEndProcessor::processSingleEnd(ReadPack* pack, ThreadConfig* config, 
         if(r1 != or1 && r1 != NULL)
             recycleToPool(tid, r1);
     }
+    }   // F22: general loop
 
     if(mOptions->split.enabled) {
         // split output by each worker thread
@@ -411,6 +580,7 @@ bool SingleEndProcessor::processSingleEnd(ReadPack* pack, ThreadConfig* config, 
     if (mDetDup)
         mDuplicate->storePack(packIndex, detHash, pack->count);
 
+    if (pack->recs) { giveRaw(pack->raw, pack->rawCap); delete[] pack->recs; }
     delete pack->data;
     delete pack;
 
@@ -436,13 +606,26 @@ void SingleEndProcessor::readerTask()
     reader.setReadPool(mReadPool);
     int count=0;
     bool needToBreak = false;
+    // F22: raw-text records (as the paired-end P1 reader): scanFast() takes a whole record under exactly the
+    // conditions of read()'s whole-record fast path; any other record is read() as before
+    size_t packBytes = 0;
+    char* p1Raw = NULL; size_t p1Len = 0, p1Cap = 0; uint32_t* p1Recs = NULL;
     while(true){
-        Read* read = reader.read();
-        if(!read || needToBreak){
+        Read* read = NULL;
+        bool p1Fast = false;
+        if (mRawFast && !needToBreak) {
+            if (!p1Recs) { takeRaw(p1Raw, p1Cap); p1Len = 0; p1Recs = new uint32_t[4 * (size_t)PACK_SIZE]; }
+            p1Fast = reader.scanFast(p1Raw, p1Len, p1Cap, p1Recs + 4 * (size_t)count);
+        }
+        if (!p1Fast)
+            read = reader.read();
+        if((!read && !p1Fast) || needToBreak){
             // the last pack
             ReadPack* pack = new ReadPack;
             pack->data = data;
             pack->count = count;
+            pack->bytes = packBytes;
+            pack->raw = p1Raw; pack->rawCap = p1Cap; pack->recs = p1Recs; p1Raw = NULL; p1Cap = 0; p1Recs = NULL;
             mInputLists[mPackReadCounter % mOptions->thread]->produce(pack);
             mPackReadCounter++;
             mBackpressureCV.notify_all();
@@ -453,7 +636,16 @@ void SingleEndProcessor::readerTask()
             }
             break;
         }
-        data[count] = read;
+        if (p1Fast) {
+            const uint32_t* r_ = p1Recs + 4 * (size_t)count;
+            data[count] = NULL;
+            packBytes += (size_t)r_[1] + r_[2] + r_[3] + r_[2] + 4;
+        } else {
+            data[count] = read;
+            if (p1Recs) p1Recs[4 * (size_t)count + 1] = UINT32_MAX;   // no raw text for this record
+            if (mRawFast)
+                packBytes += read->mName->size() + read->mSeq->size() + read->mStrand->size() + read->mQuality->size() + 4;
+        }
         count++;
         // configured to process only first N reads
         if(mOptions->readsToProcess >0 && count + readNum >= mOptions->readsToProcess) {
@@ -469,6 +661,9 @@ void SingleEndProcessor::readerTask()
             ReadPack* pack = new ReadPack;
             pack->data = data;
             pack->count = count;
+            pack->bytes = packBytes;
+            pack->raw = p1Raw; pack->rawCap = p1Cap; pack->recs = p1Recs; p1Raw = NULL; p1Cap = 0; p1Recs = NULL;
+            packBytes = 0;
             mInputLists[mPackReadCounter % mOptions->thread]->produce(pack);
             mPackReadCounter++;
             mBackpressureCV.notify_all();

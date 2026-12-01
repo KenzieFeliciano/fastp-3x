@@ -260,15 +260,19 @@ void Duplicate::hashPairFastRaw(const char* s1, int l1, const char* s2, int l2, 
 }
 
 void Duplicate::hashReadFast(Read* r, uint32* h0, uint32* h1) {
-    int l = r->length();
+    hashReadFastRaw(r->mSeq->c_str(), r->length(), h0, h1);
+}
+
+// F22: the unchanged body of hashReadFast on the sequence's bytes and length
+void Duplicate::hashReadFastRaw(const char* s, int l, uint32* h0, uint32* h1) {
     if (l > (1 << 16) - 1) {
         uint64 positions[8] = {0};
-        seq2intvector(r->mSeq->c_str(), l, positions);
+        seq2intvector(s, l, positions);
         *h0 = (uint32)positions[0]; *h1 = (uint32)positions[1];
         return;
     }
     uint32 a0 = mC0[l], a1 = mC1[l];
-    dotFast(r->mSeq->c_str(), l, 0, a0, a1);
+    dotFast(s, l, 0, a0, a1);
     *h0 = a0; *h1 = a1;
 }
 

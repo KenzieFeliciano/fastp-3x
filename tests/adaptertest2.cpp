@@ -1,6 +1,7 @@
 // F21 exactness test: the whole match decision of trimBySequence (found, pos, insertion/deletion phase) of
 // stock fastp v1.3.7 (its three loops, copied verbatim below, with stock's Matcher and countMismatchesBounded)
-// versus the candidate (firstHammingMatch + FASTP_FOGM, extracted verbatim from src/adaptertrimmer.cpp), plus
+// versus the candidate (firstHammingMatch + FASTP_FOGM, extracted verbatim from src/adaptertrimmer.cpp, and the
+// F22 adapterMatchPos that trimBySequence and trimBySequenceRaw call), plus
 // firstOneGapMatchV versus firstOneGapMatch on every call. Inputs place mutated adapter copies anywhere in the read
 // (also running off its end, and A-tailed adapter dimers at its start), over 2-, 4- and 5-letter alphabets,
 // adapter lengths 1-140 (the vector one-gap path covers <= 112) and reads up to 1100 bases (the vector hamming
@@ -99,6 +100,9 @@ int main(int argc, char** argv) {
         }
         const char* rd = r.c_str(); const char* ad = a.c_str();
         Dec s = stockDecision(rd, rlen, ad, alen, matchReq), c = candDecision(rd, rlen, ad, alen, matchReq);
+        int mp = 0;   // F22: the factored decision used by trimBySequence and trimBySequenceRaw
+        const bool mf = adapterMatchPos(rd, rlen, ad, alen, matchReq, mp);
+        if (mf != s.found || (mf && mp != s.pos)) c.found = !s.found;   // counted as a mismatch below
         tested++; ph[s.phase]++;
         if (s.found != c.found || s.pos != c.pos || s.phase != c.phase) {
             if (bad++ < 5) printf("MISMATCH rlen %d alen %d req %d: stock %d/%d/%d cand %d/%d/%d\n", rlen, alen, matchReq,

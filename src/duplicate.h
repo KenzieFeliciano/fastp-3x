@@ -32,6 +32,7 @@ public:
     void hashPairFast(Read* r1, Read* r2, uint32* h0, uint32* h1);
     void hashPairFastRaw(const char* s1, int l1, const char* s2, int l2, uint32* h0, uint32* h1);
     void hashReadFast(Read* r, uint32* h0, uint32* h1);
+    void hashReadFastRaw(const char* s, int l, uint32* h0, uint32* h1);
     inline void prefetchFast(uint32 h0, uint32 h1) {
         __builtin_prefetch((const void*)(mDupBuf + (h0 >> 3)), 1, 0);
         __builtin_prefetch((const void*)(mDupBuf + mBufLenInBytes + (h1 >> 3)), 1, 0);

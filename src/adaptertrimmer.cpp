@@ -224,14 +224,11 @@ bool AdapterTrimmer::trimByMultiSequences(Read* r, FilterResult* fr, vector<stri
     return trimmed;
 }
 
-bool AdapterTrimmer::trimBySequence(Read* r, FilterResult* fr, string& adapterseq, bool isR2, int matchReq) {
+// F22: the match decision of trimBySequence (unchanged statements), shared by the Read and raw-text forms. Reads
+// rdata[0..rlen) and adata[0..alen) only. Returns found; pos is stock's pos when found.
+static bool adapterMatchPos(const char* rdata, int rlen, const char* adata, int alen, int matchReq, int& posOut) {
     const int allowOneMismatchForEach = 8;
-
-    int rlen = r->length();
-    int alen = adapterseq.length();
-
-    const char* adata = adapterseq.c_str();
-    const char* rdata = r->mSeq->c_str();
+    (void)allowOneMismatchForEach;
 
     if(alen < matchReq)
         return false;
@@ -300,6 +297,21 @@ bool AdapterTrimmer::trimBySequence(Read* r, FilterResult* fr, string& adapterse
         }
     }
 
+    posOut = pos;
+    (void)hasInsertion; (void)hasDeletion;
+    return found;
+}
+
+bool AdapterTrimmer::trimBySequence(Read* r, FilterResult* fr, string& adapterseq, bool isR2, int matchReq) {
+    int rlen = r->length();
+    int alen = adapterseq.length();
+
+    const char* adata = adapterseq.c_str();
+    const char* rdata = r->mSeq->c_str();
+
+    int pos = 0;
+    const bool found = adapterMatchPos(rdata, rlen, adata, alen, matchReq, pos);
+
     if(found) {
         if(pos < 0) {
             string adapter = adapterseq.substr(0, alen+pos);
@@ -320,6 +332,28 @@ bool AdapterTrimmer::trimBySequence(Read* r, FilterResult* fr, string& adapterse
     }
 
     return false;
+}
+
+// F22: trimBySequence for a read given as raw text whose current length is len (a prefix of seq): the same
+// decision and FilterResult records; len becomes the length trimBySequence leaves the Read with.
+bool AdapterTrimmer::trimBySequenceRaw(const char* seq, int& len, FilterResult* fr, string& adapterseq, bool isR2, int matchReq) {
+    const int rlen = len;
+    const int alen = adapterseq.length();
+    int pos = 0;
+    if (!adapterMatchPos(seq, rlen, adapterseq.c_str(), alen, matchReq, pos))
+        return false;
+    if(pos < 0) {
+        string adapter = adapterseq.substr(0, alen+pos);
+        len = 0;
+        if(fr)
+            fr->addAdapterTrimmed(adapter, isR2);
+    } else {
+        string adapter(seq + pos, (size_t)(rlen - pos));
+        len = pos;
+        if(fr)
+            fr->addAdapterTrimmed(adapter, isR2);
+    }
+    return true;
 }
 
 bool AdapterTrimmer::test() {
