@@ -649,12 +649,64 @@ void FastqReader::getLine(string* line){
 	return;
 }
 
+#if defined(__aarch64__)
+// F27: bit i set iff p[i] is '\r' or '\n', for i in [0, 64)
+static inline uint64_t fastp_eol_mask64(const uint8_t* p) {
+    static const uint8_t W[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    const uint8x16_t w = vld1q_u8(W), cr = vdupq_n_u8('\r'), lf = vdupq_n_u8('\n');
+    uint8x16_t v0 = vld1q_u8(p), v1 = vld1q_u8(p + 16), v2 = vld1q_u8(p + 32), v3 = vld1q_u8(p + 48);
+    v0 = vandq_u8(vorrq_u8(vceqq_u8(v0, cr), vceqq_u8(v0, lf)), w);
+    v1 = vandq_u8(vorrq_u8(vceqq_u8(v1, cr), vceqq_u8(v1, lf)), w);
+    v2 = vandq_u8(vorrq_u8(vceqq_u8(v2, cr), vceqq_u8(v2, lf)), w);
+    v3 = vandq_u8(vorrq_u8(vceqq_u8(v3, cr), vceqq_u8(v3, lf)), w);
+    uint8x16_t s = vpaddq_u8(vpaddq_u8(v0, v1), vpaddq_u8(v2, v3));
+    s = vpaddq_u8(s, s);
+    return vgetq_lane_u64(vreinterpretq_u64_u8(s), 0);
+}
+#endif
+
 bool FastqReader::scanFast(char*& raw, size_t& rawLen, size_t& rawCap, uint32_t* rec){
 	// the same conditions, in the same order, as the whole-record fast path in read(); nothing else is
 	// consumed or changed when they fail
 	const char* b = mFastqBuf;
 	const int n = mBufDataLen;
 	const int s0 = mBufUsedLen;
+#if defined(__aarch64__)
+	// F27: the first four '\r'/'\n' positions at or after s0, from 64-byte masks over [s0, n). b[s0] == '@' is not
+	// an end of line, so e0 = fastp_find_eol(b, s0, n) and each next e_k = fastp_find_eol(b, e_{k-1} + 1, n) are the
+	// successive set bits. All four lie below n when found inside whole 64-byte blocks; otherwise the unchanged
+	// path below decides.
+	if (s0 < n && b[s0] == '@') {
+		int e[4], f = 0;
+		for (int base = s0; f < 4 && base + 64 <= n; base += 64) {
+			uint64_t m = fastp_eol_mask64((const uint8_t*)b + base);
+			while (m && f < 4) { e[f++] = base + __builtin_ctzll(m); m &= m - 1; }
+		}
+		if (f == 4) {
+			const int e0 = e[0], s1 = e0 + 1, e1 = e[1], s2 = e1 + 1, e2 = e[2], s3 = e2 + 1, e3 = e[3];
+			if (b[e0] == '\n' && b[e1] == '\n' && b[e2] == '\n' && e2 > s2 && b[s2] == '+' && b[e3] == '\n' &&
+			    e3 - s3 == e1 - s1) {
+				const size_t len = (size_t)(e3 + 1 - s0);
+				if (rawLen + len > rawCap) {
+					size_t cap = rawCap ? rawCap : 1;
+					while (cap < rawLen + len) cap *= 2;
+					char* nb = (char*)realloc(raw, cap);
+					if (!nb) { cerr << "out of memory" << endl; exit(-1); }
+					raw = nb; rawCap = cap;
+				}
+				memcpy(raw + rawLen, b + s0, len);
+				rec[0] = (uint32_t)rawLen;
+				rec[1] = (uint32_t)(e0 - s0);
+				rec[2] = (uint32_t)(e1 - s1);
+				rec[3] = (uint32_t)(e2 - s2);
+				rawLen += len;
+				mBufUsedLen = e3 + 1;
+				return true;
+			}
+			return false;
+		}
+	}
+#endif
 	if (s0 < n && b[s0] == '@') {
 		const int e0 = fastp_find_eol(b, s0, n);
 		if (e0 < n && b[e0] == '\n') {
