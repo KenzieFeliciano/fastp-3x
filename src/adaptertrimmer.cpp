@@ -193,7 +193,56 @@ static int firstHammingMatch(const char* rdata, int rlen, const char* adata, int
     static const uint8_t IOTA[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
     const uint8x16_t iota = vld1q_u8(IOTA);
     const uint8x16_t a0 = vld1q_u8(ab);
-    for (int pos = start; pos < end; pos++) {
+    int pos = start;
+    // F26: positions pos >= 0 (so = 0) are filtered 16 at a time by columns: for compared byte j, lanes l = 0..15 of
+    // one block hold r[b + l + j] != a[j], live when j < min(16, cmplen(b + l)), i.e. j < alen and b + l + j < rlen.
+    // The per-lane sums are the same first-16-byte mismatch counts as the per-position filter below, and positions
+    // that survive are checked in increasing order by the same countMismatchesBounded call. Reads rb[b .. b + 30] for
+    // b < end <= rlen, inside the rlen + 32 bytes the per-position filter may read.
+    const int negEnd = std::min(end, 0);
+    for (; pos < negEnd; pos++) {
+        const int cmplen = std::min(rlen - pos, alen), so = std::max(0, -pos);
+        const int n = cmplen - so, allowed = cmplen / 8;
+        if (n > 0 && pos + so >= 0 && pos + so + 16 <= rlen + 32) {
+            const uint8x16_t a = so ? vld1q_u8(ab + so) : a0;
+            const uint8x16_t live = vcltq_u8(iota, vdupq_n_u8((uint8_t)std::min(n, 16)));
+            const uint8x16_t ne = vbicq_u8(live, vceqq_u8(a, vld1q_u8(rb + pos + so)));
+            if ((int)vaddvq_u8(vshrq_n_u8(ne, 7)) > allowed)
+                continue;
+        }
+        if (fastp_simd::countMismatchesBounded(adata + so, rdata + so + pos, cmplen - so, allowed) <= allowed)
+            return pos;
+    }
+    if (end <= rlen) {
+        static const uint16_t IOTA16[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+        const uint16x8_t i16 = vld1q_u16(IOTA16);
+        const int jmax = std::min(16, alen);
+        for (int b = pos; b < end; b += 16) {
+            uint8x16_t cnt = vdupq_n_u8(0);
+            for (int j = 0; j < jmax; j++) {
+                const int lim = std::max(0, std::min(16, rlen - b - j));
+                const uint8x16_t live = vcltq_u8(iota, vdupq_n_u8((uint8_t)lim));
+                cnt = vsubq_u8(cnt, vbicq_u8(live, vceqq_u8(vld1q_u8(rb + b + j), vdupq_n_u8(ab[j]))));
+            }
+            // allowed(b + l) = min(rlen - b - l, alen) / 8; lanes l >= end - b are dropped below
+            const uint16x8_t x = vdupq_n_u16((uint16_t)(rlen - b)), al = vdupq_n_u16((uint16_t)alen);
+            const uint16x8_t c0 = vminq_u16(vsubq_u16(x, i16), al);
+            const uint16x8_t c1 = vminq_u16(vsubq_u16(x, vaddq_u16(i16, vdupq_n_u16(8))), al);
+            const uint8x16_t allowedv = vcombine_u8(vmovn_u16(vshrq_n_u16(c0, 3)), vmovn_u16(vshrq_n_u16(c1, 3)));
+            const int nl = std::min(16, end - b);
+            const uint8x16_t ok = vandq_u8(vcleq_u8(cnt, allowedv), vcltq_u8(iota, vdupq_n_u8((uint8_t)nl)));
+            uint64_t bits = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(ok), 4)), 0);
+            while (bits) {
+                const int l = __builtin_ctzll(bits) >> 2;
+                bits &= ~(0xFULL << (4 * l));
+                const int p = b + l, cmplen = std::min(rlen - p, alen), allowed = cmplen / 8;
+                if (fastp_simd::countMismatchesBounded(adata, rdata + p, cmplen, allowed) <= allowed)
+                    return p;
+            }
+        }
+        return INT_MIN;
+    }
+    for (; pos < end; pos++) {
         const int cmplen = std::min(rlen - pos, alen), so = std::max(0, -pos);
         const int n = cmplen - so, allowed = cmplen / 8;
         if (n > 0 && pos + so >= 0 && pos + so + 16 <= rlen + 32) {
