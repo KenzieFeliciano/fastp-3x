@@ -72,11 +72,49 @@ static inline int8x16_t fogmScanMin(int8x16_t x) {
     x = vminq_s8(x, vextq_s8(inf, x, 8));
     return x;
 }
+// F23: true when p[0 .. n) lies inside one 4 KiB page, so vector loads that run past the caller's bytes (into lanes
+// that are masked off) cannot fault. Callers fall back to their padded copies otherwise.
+static inline bool fastpSpanOk(const void* p, int n) {
+    return n <= 4096 && (int)((uintptr_t)p & 4095) <= 4096 - n;
+}
+
+// F23: exact whole-call reject for firstOneGapMatch, read straight from the caller's bytes. For any c and any split i in
+// [1, c-1], P(i) + S(c) - S(i) counts every k < c once, as e1[k] (k < i) or as e2[k] (k >= i), so
+// S(c) + M(c) >= B(c) = #{k < c : e1[k] && e2[k]}. A match needs c/8 - 1 >= 0, so c >= 8. If B(8m) >= m for every m
+// with 8m <= cmax, then for c in [8m, 8m+7] (c <= cmax): B(c) >= B(8m) >= m > c/8 - 1, so no c up to cmax, hence no
+// pos, can match and firstOneGapMatch returns -1. Lanes k >= cmax are masked off; only groups inside [0, cmax) are
+// summed. Reads ins[0 .. 16*nch + 16] and nor[0 .. 16*nch - 1] (nch = ceil(cmax / 16), cmax <= 64).
+static inline bool fogmRejectAll(const char* ins, const char* nor, int cmax) {
+    static const uint8_t IOTA[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    const uint8x16_t iota = vld1q_u8(IOTA);
+    const uint8_t* a = (const uint8_t*)ins;
+    const uint8_t* n = (const uint8_t*)nor;
+    uint64_t acc = 0;
+    for (int t = 0; 16 * t < cmax; t++) {
+        const uint8x16_t nv = vld1q_u8(n + 16 * t);
+        const uint8x16_t eq = vorrq_u8(vceqq_u8(vld1q_u8(a + 16 * t), nv), vceqq_u8(vld1q_u8(a + 16 * t + 1), nv));
+        const uint8x16_t live = vcltq_u8(vaddq_u8(iota, vdupq_n_u8((uint8_t)(16 * t))), vdupq_n_u8((uint8_t)cmax));
+        const uint8x16_t b = vshrq_n_u8(vbicq_u8(live, eq), 7);
+        const uint64x2_t g = vpaddlq_u32(vpaddlq_u16(vpaddlq_u8(b)));
+        const int m0 = 2 * t + 1, m1 = 2 * t + 2;
+        acc += vgetq_lane_u64(g, 0);
+        if (8 * m0 > cmax) return true;
+        if (acc < (uint64_t)m0) return false;
+        acc += vgetq_lane_u64(g, 1);
+        if (8 * m1 > cmax) return true;
+        if (acc < (uint64_t)m1) return false;
+    }
+    return true;
+}
+
 static int firstOneGapMatchV(const char* ins, const char* nor, int cBase, int cCap, int posEnd) {
     if (posEnd <= 0) return -1;
     const int cmax = std::min(cBase, cCap);
     if (cmax < 2) return -1;
     if (cmax > FASTP_FOGM_VMAX) return firstOneGapMatch(ins, nor, cBase, cCap, posEnd);
+    if (cmax <= 64 && fastpSpanOk(ins, 16 * ((cmax + 15) >> 4) + 17) && fastpSpanOk(nor, 16 * ((cmax + 15) >> 4)) &&
+        fogmRejectAll(ins, nor, cmax))
+        return -1;   // F23: exact reject, no copies
     const int nch = (cmax + 15) >> 4;
     // padded copies (bytes past the read ones only reach lanes j >= cmax, which no c uses)
     alignas(16) uint8_t ib[FASTP_FOGM_VMAX + 32], nb[FASTP_FOGM_VMAX + 32];
@@ -137,11 +175,21 @@ static int firstHammingMatch(const char* rdata, int rlen, const char* adata, int
         }
         return INT_MIN;
     }
-    alignas(16) uint8_t rb[FASTP_HAM_VMAX + 32], ab[FASTP_HAM_VMAX + 32];
-    memcpy(rb, rdata, rlen);
-    memset(rb + rlen, 0, 32);
-    memcpy(ab, adata, alen);
-    memset(ab + alen, 0, 32);
+    alignas(16) uint8_t rbuf[FASTP_HAM_VMAX + 32], abuf[FASTP_HAM_VMAX + 32];
+    // F23: lanes past the read or adapter are masked off by `live`, so when the bytes up to +32 lie in one page the
+    // vector filter reads the caller's buffers directly instead of zero-padded copies (same lanes, same decisions).
+    const uint8_t* rb = (const uint8_t*)rdata;
+    const uint8_t* ab = (const uint8_t*)adata;
+    if (!fastpSpanOk(rdata, rlen + 32)) {
+        memcpy(rbuf, rdata, rlen);
+        memset(rbuf + rlen, 0, 32);
+        rb = rbuf;
+    }
+    if (!fastpSpanOk(adata, alen + 32)) {
+        memcpy(abuf, adata, alen);
+        memset(abuf + alen, 0, 32);
+        ab = abuf;
+    }
     static const uint8_t IOTA[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
     const uint8x16_t iota = vld1q_u8(IOTA);
     const uint8x16_t a0 = vld1q_u8(ab);
