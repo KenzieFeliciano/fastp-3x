@@ -1,0 +1,36 @@
+{
+  "json_bio_equal": true,
+  "dup_json_equal": true,
+  "dup_html_display_equal": true,
+  "html_normalized_equal": true,
+  "stderr_equal": true,
+  "gzip_pin": "338aa3ef7acf8dfad2baa751d0ed687ab8ecf66df21871ca52f88058d0cae21b",
+  "sha_stock": "338aa3ef7acf8dfad2baa751d0ed687ab8ecf66df21871ca52f88058d0cae21b",
+  "sha_f27": "338aa3ef7acf8dfad2baa751d0ed687ab8ecf66df21871ca52f88058d0cae21b",
+  "sha_equal_pin": true,
+  "gzip_t": [
+    "stock gzip-t ok",
+    "f27 gzip-t ok"
+  ],
+  "arms": {
+    "stock": {
+      "bio_sha": "3b92372c038e61335362012362a61412c9115e41b3f133473690d31f2f6076d1",
+      "dup_json": "0.770844",
+      "dup_html": [
+        "77.084363% (may be overestimated since this is SE data)"
+      ],
+      "html_norm_sha": "d63f120afd3ae80131c6b8f7b465e28eb72279420ece6e0d00bcfdcf8747f915",
+      "html_bytes": 218154
+    },
+    "f27": {
+      "bio_sha": "3b92372c038e61335362012362a61412c9115e41b3f133473690d31f2f6076d1",
+      "dup_json": "0.770844",
+      "dup_html": [
+        "77.084363% (may be overestimated since this is SE data)"
+      ],
+      "html_norm_sha": "d63f120afd3ae80131c6b8f7b465e28eb72279420ece6e0d00bcfdcf8747f915",
+      "html_bytes": 218148
+    }
+  },
+  "all_equal": true
+}

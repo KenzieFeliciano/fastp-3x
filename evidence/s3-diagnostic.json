@@ -1,0 +1,113 @@
+{
+  "rows": {
+    "record": {
+      "wall": 19.21,
+      "user": 17.756,
+      "sys": 1.446,
+      "cpu": 19.202,
+      "sp_close": [
+        "SP_CLOSE id=0 mode=1 members=224",
+        "SP_CLOSE id=1 mode=1 members=224"
+      ]
+    },
+    "verify": {
+      "wall": 7.74,
+      "user": 6.177,
+      "sys": 1.56,
+      "cpu": 7.737,
+      "sp_close": [
+        "SP_CLOSE id=0 mode=3 members=224",
+        "SP_CLOSE id=1 mode=3 members=224"
+      ]
+    },
+    "b1-stock": {
+      "wall": 33.425,
+      "user": 32.402,
+      "sys": 1.013,
+      "cpu": 33.415,
+      "sp_close": []
+    },
+    "b1-f19": {
+      "wall": 17.019,
+      "user": 16.139,
+      "sys": 0.877,
+      "cpu": 17.016,
+      "sp_close": []
+    },
+    "b1-control": {
+      "wall": 18.843,
+      "user": 16.867,
+      "sys": 1.972,
+      "cpu": 18.839000000000002,
+      "sp_close": [
+        "SP_CLOSE id=0 mode=2 members=224",
+        "SP_CLOSE id=1 mode=2 members=224"
+      ]
+    },
+    "b1-replay": {
+      "wall": 7.7,
+      "user": 5.722,
+      "sys": 1.974,
+      "cpu": 7.696000000000001,
+      "sp_close": [
+        "SP_CLOSE id=0 mode=3 members=224",
+        "SP_CLOSE id=1 mode=3 members=224"
+      ]
+    },
+    "b2-replay": {
+      "wall": 7.437,
+      "user": 5.617,
+      "sys": 1.815,
+      "cpu": 7.432,
+      "sp_close": [
+        "SP_CLOSE id=0 mode=3 members=224",
+        "SP_CLOSE id=1 mode=3 members=224"
+      ]
+    },
+    "b2-control": {
+      "wall": 18.754,
+      "user": 16.828,
+      "sys": 1.912,
+      "cpu": 18.74,
+      "sp_close": [
+        "SP_CLOSE id=0 mode=2 members=224",
+        "SP_CLOSE id=1 mode=2 members=224"
+      ]
+    },
+    "b2-f19": {
+      "wall": 17.577,
+      "user": 16.496,
+      "sys": 1.076,
+      "cpu": 17.572,
+      "sp_close": []
+    },
+    "b2-stock": {
+      "wall": 34.301,
+      "user": 33.168,
+      "sys": 1.124,
+      "cpu": 34.292,
+      "sp_close": []
+    }
+  },
+  "b1": {
+    "budget": 11.141666666666666,
+    "replay_cpu": 7.696000000000001,
+    "headroom": 3.445666666666665,
+    "control_minus_f19": 1.823000000000004,
+    "f19_ratio": 1.9639814325165992,
+    "headroom_ns_per_writer_byte": 1.8974909504146422
+  },
+  "b2": {
+    "budget": 11.433666666666667,
+    "replay_cpu": 7.432,
+    "headroom": 4.001666666666667,
+    "control_minus_f19": 1.1679999999999993,
+    "f19_ratio": 1.9514706719007793,
+    "headroom_ns_per_writer_byte": 2.2036740698198503
+  },
+  "writer_payload_bytes": {
+    "r1.fq.gz": 907660065,
+    "r2.fq.gz": 908246707
+  },
+  "power_checks_passed": true
+}
