@@ -1,14 +1,15 @@
-# How the fastp project progressed
+# How the project unfolded
 
-The project asks whether fastp can finish at least three times faster on a single Apple Silicon CPU core while producing exactly the same gzip files and report values as fastp v1.3.7. That requirement turns the original encoder into a specification. A different compression decision can change the file even when every cleaned read still matches.
+fastp-3x started as a semester project: make fastp 1.3.7 at least 3× faster on one Apple Silicon CPU core, with every output file and report byte-for-byte identical. The full story is in [docs/PAPER.md](docs/PAPER.md); this is the short version.
 
-| When | What changed | How it redirected the work |
-| --- | --- | --- |
-| Early November | The project pinned the stock release and benchmark inputs. It added repeated runs and exact output checks. | Runs became comparable, and changes that altered gzip or report values could be ruled out early. |
-| Late November | The protocol moved to one enforced core for the whole program. | Improvements from overlapping reader, worker, and writer threads no longer counted toward the target. Time spent in compression became a priority on the hardest datasets. |
-| Early December | Successive candidates sped up adapter search, the single-end read path, and portions of the exact encoder. | The independently reproduced F27 comparison reached 3.067× median wall speed on S1, while harder development datasets remained below target. |
-| December 6–8 | Short traces let us reject several proposed encoder shortcuts before running whole datasets. | We learned to count cache traffic and index updates alongside the comparisons a shortcut removes. |
+| When | What happened | What it changed |
+| :- | :- | :- |
+| October | The 3× target was set for uncompressed FASTQ. The original plan was to speed up adapter matching. | Profiling showed adapter and overlap checks took under 4% of the time. Reading, statistics and compression took most of the rest. |
+| Early November | Stock fastp 1.3.7, the compiler and the test datasets were pinned. Repeated alternating runs and exact output checks after every run became the standard. | Results became comparable, and any change that altered an output byte was caught immediately. Unmodified fastp turned out to report slightly different duplication rates across multi-threaded runs, so its single-thread value became the reference. |
+| Mid November | Compressed output also had to match fastp's byte for byte. | A custom compressor with smaller but different files was dropped. Work began on a faster compressor that reproduces libdeflate's exact output. |
+| Late November | The whole program had to run on one CPU core. | Gains from spreading work across reader, worker and writer threads no longer counted. Every gain had to come from doing less work per read. |
+| Early December | Successive versions sped up reading, statistics, adapter search and the exact compressor. | Identical gzip output reached 3.07× on S1 (independently reproduced) and about 2× on the hardest dataset. |
+| Mid December | The full one-core measurement of uncompressed output began on every development dataset. | Uncompressed output passed 3× on every dataset measured so far, including the hardest ([RESULTS.md](RESULTS.md)). |
+| December | About twenty alternative exact-output compressor designs were built and timed. | All produced identical output, but none reached 3× for gzip on every dataset. A cost model showed why ([paper, Section 4.1](docs/PAPER.md#41-why-compressed-output-stops-near-2)). |
 
-One example illustrates why the project moved to short tests. A wider match-history entry eliminated about 98% of the modeled reads of candidate input bytes on two short S2 traces. It also tripled modeled cache misses. Putting more information next to each link avoided a lookup but made the table much larger, so the team dropped that layout before a native benchmark. A later compact layout avoided roughly 30% of candidate visits' byte comparisons and still fell short of its cache-traffic target. These are results from trace models. [Wider-layout data](evidence/inline-link-traffic.jsonl) · [Compact-layout data](evidence/relative-link-traffic.jsonl)
-
-The current result is a useful demonstration on one real dataset and a measured description of where the overall goal still falls short. The next milestone is one frozen candidate that can survive the same exactness checks and clear 3.00× on every required dataset, including the held-outs. [Benchmark results](RESULTS.md)
+Release candidate 1 (version 1.3.7-3x.1) is the 27th version of the program. About 100 ideas were tested and ruled out along the way, and every run, failure and rejected idea is kept in the project's research logs.

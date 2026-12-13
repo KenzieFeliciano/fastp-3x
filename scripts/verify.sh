@@ -6,13 +6,14 @@
 #   zsh scripts/verify.sh --gzip reads_R1.fastq reads_R2.fastq     # gzip output (-z 4) instead
 #   zsh scripts/verify.sh --candidate "$(which fastp-3x)" reads.fastq   # check a Homebrew-installed copy
 #
-# It builds both programs if needed, compares every output file and report value (submission/check.py),
+# It builds both programs if needed, compares every output file and report value (scripts/check.py),
 # then times alternating stock/new runs with -w 1 and prints the median speedup. Each timed run's
 # output fingerprints are checked against the stock run too. Everything is written under .verify/.
 set -euo pipefail
 REPO=${0:A:h:h}
 cd "$REPO"
-STOCK_COMMIT=8a2397b6628ae14127efdb7566f67fc05f9aea56   # upstream OpenGene/fastp tag v1.3.7
+STOCK_COMMIT=8a2397b6628ae14127efdb7566f67fc05f9aea56       # upstream OpenGene/fastp tag v1.3.7
+LIBDEFLATE_COMMIT=92e6a0db9fa848d742f9eb286c92afc60f2c3dda  # upstream ebiggers/libdeflate tag v1.26
 
 runs=3; gzip=0; inputs=(); CAND=
 while (( $# )); do
@@ -41,7 +42,7 @@ say() { print -r -- "==> $*"; }
 # 1. Prerequisites -----------------------------------------------------------------------------------
 [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || say "warning: built and measured on Apple Silicon macOS; this machine is $(uname -sm)"
 missing=()
-for p in pkgconf isa-l highway libdeflate; do brew list --versions $p >/dev/null 2>&1 || missing+=($p); done
+for p in pkgconf isa-l highway; do brew list --versions $p >/dev/null 2>&1 || missing+=($p); done
 if (( ${#missing} )); then
   print -u2 "Missing Homebrew packages. Install them, then run this again:"
   print -u2 "  brew install ${missing[*]}"
@@ -54,22 +55,44 @@ if [[ -n $CAND ]]; then
   [[ -x $CAND ]] || { print -u2 "candidate not found: $CAND"; exit 2; }
 elif [[ ! -x ./fastp ]]; then
   say "building fastp-3x (a few minutes)"
-  zsh scripts/build-3x.sh -j1 INCLUDE_DIRS=vendor/libdeflate > .verify/build-3x.log 2>&1 || { tail -30 .verify/build-3x.log; exit 4; }
+  zsh scripts/build-3x.sh -j4 INCLUDE_DIRS=vendor/libdeflate > .verify/build-3x.log 2>&1 || { tail -30 .verify/build-3x.log; exit 4; }
 fi
 
-# 3. Build unchanged fastp v1.3.7 -------------------------------------------------------------------
+# 3. Build unchanged fastp v1.3.7 against unmodified libdeflate 1.26 ----------------------------------
+# fastp 1.3.7's gzip output depends on the libdeflate version it links. Homebrew now ships a newer
+# libdeflate, so stock is linked statically against the official 1.26 release, as in our measurements.
+LD126=.verify/libdeflate-1.26
+if [[ ! -f $LD126/build/libdeflate.a ]]; then
+  say "fetching and building libdeflate 1.26 for stock fastp"
+  rm -rf $LD126
+  git clone --quiet --depth 1 --branch v1.26 https://github.com/ebiggers/libdeflate.git $LD126 > .verify/build-libdeflate.log 2>&1
+  [[ $(git -C $LD126 rev-parse HEAD) == $LIBDEFLATE_COMMIT ]] || { print -u2 "libdeflate source is not v1.26 ($LIBDEFLATE_COMMIT)"; exit 4; }
+  mkdir -p $LD126/build
+  for f in lib/adler32.c lib/arm/cpu_features.c lib/crc32.c lib/deflate_compress.c lib/deflate_decompress.c \
+           lib/gzip_compress.c lib/gzip_decompress.c lib/utils.c lib/zlib_compress.c lib/zlib_decompress.c; do
+    cc -std=c99 -DNDEBUG -O3 -I$LD126 -c $LD126/$f -o $LD126/build/${f:t:r}.o
+  done
+  ar rcs $LD126/build/libdeflate.a $LD126/build/*.o
+fi
 STOCK=.verify/stock
+if [[ -x $STOCK/fastp ]] && otool -L $STOCK/fastp | grep -q libdeflate; then
+  say "rebuilding stock fastp: the existing build links a shared libdeflate"
+  rm -f $STOCK/fastp
+fi
 if [[ ! -x $STOCK/fastp ]]; then
   say "building unchanged fastp v1.3.7 (a few minutes)"
-  rm -rf $STOCK
-  if git cat-file -e $STOCK_COMMIT^{commit} 2>/dev/null; then
-    git worktree prune
-    git worktree add --detach $STOCK $STOCK_COMMIT > .verify/build-stock.log 2>&1
-  else   # no git history (e.g. a zip download): take the official upstream release instead
-    git clone --quiet --depth 1 --branch v1.3.7 https://github.com/OpenGene/fastp.git $STOCK > .verify/build-stock.log 2>&1
+  if [[ ! -d $STOCK ]]; then
+    if git cat-file -e $STOCK_COMMIT^{commit} 2>/dev/null; then
+      git worktree prune
+      git worktree add --detach $STOCK $STOCK_COMMIT > .verify/build-stock.log 2>&1
+    else   # no git history (e.g. a zip download): take the official upstream release instead
+      git clone --quiet --depth 1 --branch v1.3.7 https://github.com/OpenGene/fastp.git $STOCK > .verify/build-stock.log 2>&1
+    fi
   fi
   [[ $(git -C $STOCK rev-parse HEAD) == $STOCK_COMMIT ]] || { print -u2 "stock source is not fastp v1.3.7 ($STOCK_COMMIT)"; exit 4; }
-  (cd $STOCK && make -j8 CXX=c++) >> .verify/build-stock.log 2>&1 || { tail -30 .verify/build-stock.log; exit 4; }
+  (cd $STOCK && make clean >/dev/null 2>&1; make -j4 CXX=c++ LIBRARY_DIRS=$REPO/$LD126/build INCLUDE_DIRS=$REPO/$LD126) \
+    >> .verify/build-stock.log 2>&1 || { tail -30 .verify/build-stock.log; exit 4; }
+  if otool -L $STOCK/fastp | grep -q libdeflate; then print -u2 "stock fastp linked a shared libdeflate instead of 1.26"; exit 4; fi
 fi
 [[ $(git -C $STOCK rev-parse HEAD) == $STOCK_COMMIT ]] || { print -u2 "$STOCK is not at $STOCK_COMMIT; delete .verify/stock and rerun"; exit 4; }
 
@@ -85,7 +108,7 @@ args=(--stock $STOCK/fastp --candidate $CAND --r1 ${inputs[1]} --out $OUT/compar
 (( gzip )) && args+=(--gzip)
 say "comparing every output file and report value"
 correct=PASS
-python3 submission/check.py $args || correct=FAIL
+python3 scripts/check.py $args || correct=FAIL
 expected=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(" ".join(v["sha256"] for v in d["stock"]["outputs"].values()))' $OUT/comparison/comparison.json 2>/dev/null || true)
 
 # 5. Timing: alternating pairs, -w 1, median wall clock and median CPU time -----------------------------
@@ -122,7 +145,7 @@ sysctl = lambda k: subprocess.run(["sysctl", "-n", k], capture_output=True, text
 r = {}
 for key in ("wall", "cpu"):
     (ms, vs), (mn, vn) = t("stock", key), t("new", key)
-    r[key] = dict(stock_median=ms, new_median=mn, speedup=ms / mn, stock=vs, new=vn)
+    r[key] = dict(stock_median=ms, new_median=mn, speedup=ms / mn if mn else float('nan'), stock=vs, new=vn)
 summary = dict(outputs_identical=correct, timed_runs_identical=timed_ok, pairs=runs,
                machine=dict(chip=sysctl("machdep.cpu.brand_string"), memory_gb=int(sysctl("hw.memsize") or 0) // 2**30,
                             macos=platform.mac_ver()[0]), **r)

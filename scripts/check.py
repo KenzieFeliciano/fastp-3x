@@ -1,17 +1,95 @@
 #!/usr/bin/env python3
-"""Run a default fastp comparison and keep the outputs for review."""
+"""Run unchanged fastp and fastp-3x on the same input and compare everything they write.
+
+Compares each output file's SHA-256, every JSON report value (with exact numeric types), the duplication
+rate, and the HTML report after removing its command line and timestamps. Prints PASS or FAIL and writes
+OUT/comparison.json. Both programs' outputs and logs are kept in OUT/stock and OUT/candidate.
+"""
 
 import argparse
+import copy
+from decimal import Decimal
+import gzip
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
-import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "experiments"))
-from run_contract_benchmark import digest, gzip_evidence, split_report
+
+def digest(path):
+    h = hashlib.sha256()
+    with Path(path).open("rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def gzip_evidence(path):
+    """Fingerprint a gzip output by its decompressed content; reading to EOF checks every member's CRC."""
+    h = hashlib.sha256()
+    size = lines = 0
+    with path.open("rb") as header:
+        if header.read(3) != b"\x1f\x8b\x08":
+            raise ValueError(f"Not a gzip/deflate member: {path}")
+    with gzip.open(path, "rb") as f:
+        for block in iter(lambda: f.read(4 << 20), b""):
+            h.update(block)
+            size += len(block)
+            lines += block.count(b"\n")
+    if lines % 4:
+        raise ValueError(f"FASTQ output line count is not divisible by four: {path}")
+    compressed = path.stat().st_size
+    return {"decompressed_sha256": h.hexdigest(), "decompressed_bytes": size, "compressed_bytes": compressed,
+            "records": lines // 4, "gzip_valid": True}
+
+
+def typed_json(value):
+    """Tag every JSON node with its type, so a number can never compare equal to a string or another type."""
+    if value is None:
+        return ["null"]
+    if isinstance(value, bool):
+        return ["boolean", value]
+    if isinstance(value, Decimal):
+        return ["decimal", str(value)]
+    if isinstance(value, int):
+        return ["integer", str(value)]
+    if isinstance(value, str):
+        return ["string", value]
+    if isinstance(value, list):
+        return ["array", [typed_json(x) for x in value]]
+    if isinstance(value, dict):
+        return ["object", [[k, typed_json(value[k])] for k in sorted(value)]]
+    raise TypeError(type(value))
+
+
+def reject_constant(value):
+    raise ValueError(f"Nonfinite JSON constant {value}")
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key {key}")
+        result[key] = value
+    return result
+
+
+def split_report(path):
+    """Return the parsed report, its typed values without the command line, and the duplication rate."""
+    original = json.loads(path.read_text(), parse_float=Decimal, parse_constant=reject_constant,
+                          object_pairs_hook=unique_object)
+    values = copy.deepcopy(original)
+    values.pop("command", None)
+    if set(values.get("duplication", {})) != {"rate"}:
+        raise ValueError(f"Unexpected duplication report shape: {path}")
+    rate = values["duplication"].pop("rate")
+    if isinstance(rate, bool) or not isinstance(rate, (Decimal, int)) or not Decimal(rate).is_finite() \
+            or not 0 <= rate <= 1:
+        raise ValueError(f"Invalid duplication rate: {path}")
+    return original, typed_json(values), str(rate)
 
 
 TIMESTAMP = r"\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}"

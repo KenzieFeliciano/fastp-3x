@@ -1,0 +1,36 @@
+cff-version: 1.2.0
+message: "If you use fastp-3x, please cite fastp (see references) and this software."
+title: "fastp-3x: fastp 1.3.7, more than 3x faster on one Apple Silicon core with byte-identical output"
+authors:
+  - family-names: Feliciano
+    given-names: Kenzie
+repository-code: "https://github.com/KenzieFeliciano/fastp-3x"
+license: MIT
+version: "1.3.7-3x.1"
+references:
+  - type: article
+    title: "fastp: an ultra-fast all-in-one FASTQ preprocessor"
+    authors:
+      - family-names: Chen
+        given-names: Shifu
+      - family-names: Zhou
+        given-names: Yanqing
+      - family-names: Chen
+        given-names: Yaru
+      - family-names: Gu
+        given-names: Jia
+    journal: Bioinformatics
+    volume: 34
+    issue: 17
+    start: i884
+    end: i890
+    year: 2018
+    doi: 10.1093/bioinformatics/bty560
+  - type: article
+    title: "fastp 1.0: An ultra-fast all-round tool for FASTQ data quality control and preprocessing"
+    authors:
+      - family-names: Chen
+        given-names: Shifu
+    journal: iMeta
+    year: 2025
+    doi: 10.1002/imt2.70078
