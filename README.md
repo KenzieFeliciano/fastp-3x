@@ -17,6 +17,8 @@ On an Apple Silicon Mac with [Homebrew](https://brew.sh):
 brew install KenzieFeliciano/fastp-3x/fastp-3x
 ```
 
+> The Homebrew formula goes live with the first tagged release, in the next few days. Until then, [build from source](#building-from-source).
+
 This installs the command `fastp-3x`, so it can sit next to Homebrew's own `fastp`. The first install builds from source and takes a few minutes. To build it yourself, see [Building from source](#building-from-source).
 
 ## Quick start
