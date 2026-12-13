@@ -25,6 +25,16 @@ Details, raw timings and the gzip results are in [RESULTS.md](RESULTS.md). The w
 
 **Going further: gzip output.** When the *compressed* output must also be byte-identical to fastp's, the speedup is 3.08× on S1 and about 2× on the hardest dataset. The paper explains why: matching fastp's exact compressed bytes means repeating every choice its compressor makes.
 
+## Verify it in one command
+
+```sh
+zsh scripts/verify.sh reads_R1.fastq reads_R2.fastq
+```
+
+This builds both this version and unchanged fastp v1.3.7, checks that every output file and report value is identical, then times alternating runs with `-w 1` and prints the median speedup and your machine. It takes a few minutes the first time.
+
+**Using an AI assistant?** [VERIFY_WITH_AI.md](VERIFY_WITH_AI.md) has prompts to paste into Claude Code, Codex or similar, including one that downloads a public test dataset and runs the whole check. [AGENTS.md](AGENTS.md) gives the assistant the details.
+
 ## Build
 
 On Apple Silicon macOS, with the Xcode Command Line Tools and [Homebrew](https://brew.sh):
@@ -49,7 +59,7 @@ For paired-end reads, add `-I reads_R2.fastq -O cleaned_R2.fastq`. All other opt
 
 ## Check it yourself
 
-You need an unmodified fastp v1.3.7 to compare against. This repository's history contains it (commit `8a2397b`):
+`scripts/verify.sh` does all of this for you. To do it step by step, you need an unmodified fastp v1.3.7 to compare against. This repository's history contains it (commit `8a2397b`):
 
 ```sh
 git worktree add ../fastp-stock 8a2397b
@@ -76,7 +86,7 @@ The script prints `PASS` or `FAIL` and writes `comparison/comparison.json`. It c
 
 Both programs' outputs and logs are kept for inspection.
 
-This is a correctness check, not a benchmark. To time the two programs fairly, confine each one to a single core (for example, an ARM64 Linux container with `--cpuset-cpus=0`). Alternate the runs, and compare medians.
+`check.py` is a correctness check, not a benchmark. `scripts/verify.sh` adds the timing: alternating stock/new pairs with `-w 1`, reporting median wall-clock and CPU time. macOS can't pin a program to one core, and both programs use separate reader and writer threads even with `-w 1`, so the CPU-time speedup is the closest native measure of one-core work. The numbers above were measured in an ARM64 Linux container started with `--cpuset-cpus=0`, which allows only one core.
 
 ## What changed
 
@@ -96,7 +106,9 @@ Each change is one commit on top of upstream v1.3.7, so `git log 8a2397b..` show
 | `src/` | fastp source, with the changes |
 | `vendor/libdeflate/` | libdeflate 1.26 plus the exact-output compressor changes |
 | `scripts/build-3x.sh` | build script |
+| `scripts/verify.sh` | one-command build, correctness check and timing |
 | `submission/check.py` | stock-vs-new correctness comparison |
+| `AGENTS.md`, `VERIFY_WITH_AI.md` | instructions and prompts for AI assistants |
 | `tests/` | unit and brute-force tests for the rewritten routines |
 | `evidence/` | timing and report-comparison data behind RESULTS.md |
 | `docs/PAPER.md` | the project write-up |

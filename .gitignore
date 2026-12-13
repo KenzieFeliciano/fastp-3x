@@ -53,3 +53,6 @@ fastp-*
 *.fastq.gz
 !testdata/*
 *.frames
+
+# scripts/verify.sh builds and results
+.verify/
