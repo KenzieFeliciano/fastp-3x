@@ -43,13 +43,13 @@ development. They come gzipped from the European Nucleotide Archive, so decompre
 
 | Name | Accession | Reads | Files (https://ftp.sra.ebi.ac.uk/vol1/fastq/…) | MD5 |
 | :- | :- | :- | :- | :- |
-| S3, the hardest | DRR090730 | MiSeq genome, paired, up to 301 bp, 1.8M pairs | `DRR090/DRR090730/DRR090730_1.fastq.gz`, `…_2.fastq.gz` | `320b769356b1f263e14a7a1bf89bbf2a`, `90ff182c5c9f59d0585ec8fd3d0e6e50` |
+| S3 | DRR090730 | MiSeq genome, paired, up to 301 bp, 1.8M pairs | `DRR090/DRR090730/DRR090730_1.fastq.gz`, `…_2.fastq.gz` | `320b769356b1f263e14a7a1bf89bbf2a`, `90ff182c5c9f59d0585ec8fd3d0e6e50` |
 | S2 | DRR354678 | DNBSEQ genome, paired, 200 bp, 2.6M pairs | `DRR354/DRR354678/DRR354678_1.fastq.gz`, `…_2.fastq.gz` | `444846940c4cda2c174ed90e9f281412`, `0193a5a5da95fd9008fd418b680f0a77` |
 | S7 | DRR336835 | Ion Torrent amplicon, single-end, 6.2M reads | `DRR336/DRR336835/DRR336835.fastq.gz` | `34bf14a29260923673e462add235be5c` |
 | PE150 | ERR8052157 | NovaSeq RNA, paired, 150 bp, 22.6M pairs (large) | `ERR805/007/ERR8052157/ERR8052157_1.fastq.gz`, `…_2.fastq.gz` | `4511428e161c1b8d85caceed297d8533`, `bab966df870ba3531783238dbc641624` |
 
-S3 is the best single test: it has the smallest speedup of any dataset measured, and each run takes
-under 20 seconds, so the whole check takes a few minutes.
+S3 is the best quick test: each run takes under 20 seconds, so the whole check takes a few minutes, and its
+speedup (3.36× on one core) is below the median of the 17 datasets measured.
 
 ## How to report results
 

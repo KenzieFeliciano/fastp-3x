@@ -7,7 +7,7 @@
 
 fastp cleans sequencing reads before analysis: it trims adapters, filters low-quality reads and writes a quality report. fastp-3x is a drop-in replacement for fastp 1.3.7. It takes the same options and writes the same output files and reports, down to the last byte. Only the running time changes. Byte-identical output has been verified with fastp's default processing and `-w 1`; see [Compatibility](#compatibility).
 
-> **Status: release candidate.** The numbers below are development measurements. The last development datasets, three held-out datasets and an independent audit are still in progress, and every result will be reported, including any below 3×.
+> **Release 1.3.7-3x.1.** All 17 datasets have been measured: 14 used during development and 3 held out, run once on the frozen release and never used for tuning. Every result is reported below as measured.
 
 ## Install
 
@@ -16,8 +16,6 @@ On an Apple Silicon Mac with [Homebrew](https://brew.sh):
 ```sh
 brew install KenzieFeliciano/fastp-3x/fastp-3x
 ```
-
-> The Homebrew formula goes live with the first tagged release, in the next few days. Until then, [build from source](#building-from-source).
 
 This installs the command `fastp-3x`, so it can sit next to Homebrew's own `fastp`. The first install builds from source and takes a few minutes. To build it yourself, see [Building from source](#building-from-source).
 
@@ -41,20 +39,31 @@ The speedup is largest on uncompressed FASTQ (`.fastq` in, `.fastq` out) with `-
 
 Uncompressed FASTQ in and out, `-w 1`. Both programs run in an ARM64 Linux container confined to one core of the same Apple Silicon Mac (M2 Pro). Each dataset gets seven alternating stock/new pairs, and every run's output is checked against stock's.
 
-| Dataset | Reads | Speedup (median wall clock) | Outputs identical |
-| :- | :- | -: | :-: |
-| S3 · DRR090730 (hardest) | MiSeq genome, paired, up to 301 bp | **3.36×** | ✓ |
-| S4 · DRR540229 | NovaSeq X RNA, paired, 101 bp | **3.40×** | ✓ |
-| S2 · DRR354678 | DNBSEQ-G400 genome, paired, 200 bp | **3.54×** | ✓ |
-| PE150 · ERR8052157 | NovaSeq RNA, paired, 150 bp | **3.85×** | ✓ |
-| S7 · DRR336835 | Ion Torrent amplicon, single-end, 25–584 bp | **5.16×** | ✓ |
-| S1 · DRR030722 | HiSeq 2500 RNA, single-end, 36 bp | **7.56×** | ✓ |
-| 8 more development datasets | | in progress | |
-| 3 held-out datasets | | after the release is frozen | |
+| Dataset | Reads | One core, wall clock | One core, CPU time | Outputs identical |
+| :- | :- | -: | -: | :-: |
+| S1 · DRR030722 | HiSeq 2500 RNA, single-end, 36 bp | **7.56×** | 7.94× | ✓ |
+| S7 · DRR336835 | Ion Torrent amplicon, single-end, 25–584 bp | **5.16×** | 5.22× | ✓ |
+| Amplicon · ERR10020246 | MiSeq 16S amplicon, paired | **4.80×** | 4.82× | ✓ |
+| S8 · DRR241293 | MiSeq amplicon, paired, 297–301 bp | **3.95×** | 4.26× | ✓ |
+| PE150 · ERR8052157 | NovaSeq RNA, paired, 150 bp | **3.85×** | 4.06× | ✓ |
+| S6 · DRR066491 | HiSeq 2500 genome, paired, 250 bp | **3.82×** | 3.96× | ✓ |
+| ERR10000866 | NextSeq 500 fish genome, paired, 150 bp | **3.60×** | 3.77× | ✓ |
+| S2 · DRR354678 | DNBSEQ-G400 genome, paired, 200 bp | **3.54×** | 3.55× | ✓ |
+| S5 · ERR10019298 | NextSeq 2000 amplicon, paired, 45–100 bp | **3.46×** | 3.62× | ✓ |
+| S4 · DRR540229 | NovaSeq X RNA, paired, 101 bp | **3.40×** | 3.66× | ✓ |
+| S3 · DRR090730 | MiSeq genome, paired, up to 301 bp | **3.36×** | 3.36× | ✓ |
+| DRR013828 | HiSeq 2000 silkworm RNA, paired, 101 bp | **3.26×** | 3.53× | ✓ |
+| ERR10015301 | HiSeq 2500 human RNA, paired, 75 bp | **3.16×** | 3.30× | ✓ |
+| SRR1761705 | HiSeq 2500 gut metagenome, paired, variable length | **2.99×** | 3.27× | ✓ |
+| *Held out:* DRR053214 | MiSeq marine metagenome, paired, variable length | **4.59×** | 4.62× | ✓ |
+| *Held out:* DRR002017 | Genome Analyzer IIx *E. coli* genome, paired, 100 bp | **3.84×** | 3.86× | ✓ |
+| *Held out:* ERR3280113 | NextSeq 550 rabbit RNA, paired, variable length | **2.43×** | 2.55× | ✓ |
 
-In everyday terms, on the hardest dataset so far a job that took an hour takes about 18 minutes, with the same result files. Raw timings, the measurement protocol and the gzip results are in [RESULTS.md](RESULTS.md).
+Geometric mean over all 17: **3.80×** (one core, wall clock). 15 of 17 datasets are at 3× or more. SRR1761705 is just under, at 2.99×. ERR3280113, a held-out dataset, is at 2.43×; its CPU-time speedup is also lower (2.55×), so fastp-3x saves less work on that dataset rather than being slowed by timing noise. Without the one-core container, on a normal macOS run with `-w 1`, every dataset is 3.9× or more by wall clock and 3.2× or more by CPU time.
 
-**Gzip output.** When the *compressed* bytes must also match fastp's, the speedup is 3.08× on S1 and about 2× on the hardest dataset. Matching fastp's exact compressed bytes means repeating every choice its compressor makes; [the write-up](docs/PAPER.md) explains why that limits the gain.
+In everyday terms, at the typical speedup a job that took an hour takes about 16 minutes, with the same result files. Raw timings, the measurement protocol and the gzip results are in [RESULTS.md](RESULTS.md).
+
+**Gzip output.** When the *compressed* bytes must also match fastp's, the speedup is 3.08× on S1 and about 2× on S3. Matching fastp's exact compressed bytes means repeating every choice its compressor makes; [the write-up](docs/PAPER.md) explains why that limits the gain.
 
 ## Verify it yourself
 
@@ -89,6 +98,7 @@ Every shortcut skips only work whose answer is already known; when it isn't sure
 | **Tested on** | Apple Silicon Macs (macOS) and ARM64 Linux (in a container on the same Mac) |
 | **Other platforms** | Intel/AMD (x86-64) is not supported yet. The code has fallbacks, but they are untested and the fast paths are ARM-specific. |
 | **Options** | Accepts every fastp 1.3.7 option. Speed and byte-identical output were verified with default processing (adapter trimming, quality filtering, duplication analysis) and `-w 1`. Where a fast path doesn't apply, fastp's original code runs, but other options haven't been tested exhaustively. |
+| **Compressed files** | All speedups were measured with uncompressed input and output. Workflows that read or write `.gz` files spend more of their time on compression, so their speedup will be lower. |
 | **Threads** | `-w 1` is the verified setting. More threads work, but byte-identical reports can't be checked there: unmodified fastp's own duplication rate varies slightly from run to run with several threads. |
 | **Environment** | Variables starting with `FASTP_` are development switches (turning off single optimizations, diagnostics, test hooks). They aren't a supported interface; leave them unset. `verify.sh` and `check.py` clear them. |
 | **Upstream** | Based on fastp 1.3.7. Homebrew and Bioconda now ship fastp 1.4.0, so compare against 1.3.7. |

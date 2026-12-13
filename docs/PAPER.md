@@ -2,9 +2,9 @@
 
 Kenzie Feliciano · December 2026
 
-> Technical write-up for fastp-3x. The results are preliminary while the final measurements finish; [RESULTS.md](../RESULTS.md) has the latest numbers.
+> Technical write-up for fastp-3x. [RESULTS.md](../RESULTS.md) has the raw timings behind every number.
 
-> **Abstract.** Before scientists can study DNA sequencing data, they have to clean it, and fastp is one of the most popular tools for the job; its original paper has been cited more than 29,000 times [1]. fastp-3x makes it faster without changing what it produces. On one CPU core, it cleans uncompressed FASTQ files at least 3.36× faster than fastp v1.3.7 on every dataset measured so far, and its output files and reports match the original's down to the last byte. Most of the gain comes from doing less work per read: reading text where it sits instead of copying it, counting statistics once instead of twice, and ruling out impossible adapter positions 16 at a time. When the compressed output must match fastp's too, the speedup reaches 3.08× on one dataset and about 2× on the hardest, and Section 5 explains why.
+> **Abstract.** Before scientists can study DNA sequencing data, they have to clean it, and fastp is one of the most popular tools for the job; its original paper has been cited more than 29,000 times [1]. fastp-3x makes it faster without changing what it produces. On one CPU core, it cleans uncompressed FASTQ files 3.80× faster than fastp v1.3.7 (geometric mean over 17 real datasets, 15 of them at 3× or more), and its output files and reports match the original's down to the last byte. Most of the gain comes from doing less work per read: reading text where it sits instead of copying it, counting statistics once instead of twice, and ruling out impossible adapter positions 16 at a time. When the compressed output must match fastp's too, the speedup reaches 3.08× on one dataset and about 2× on the hardest, and Section 5 explains why.
 
 ## 1. Background
 
@@ -52,7 +52,7 @@ fastp does the same handful of steps for every read (Figure 1). The S3 dataset, 
 
 ## 4. Results
 
-Figure 2 compares each measured speedup with the 3× target, and Table 1 lists the times behind the uncompressed results. These results are preliminary: the remaining development datasets are still running, and the three held-out datasets run after the final version is locked.
+Figure 2 compares each measured speedup with the 3× target, and Table 1 lists the times behind the uncompressed results. All 17 datasets were measured with the seven-pair protocol: 14 used during development and 3 held out, run once after the final version was locked.
 
 **Figure 2.** Speedup over fastp v1.3.7 on one CPU core.
 
@@ -60,8 +60,11 @@ Figure 2 compares each measured speedup with the 3× target, and Table 1 lists t
 
 | Dataset | Speedup |
 | :- | -: |
-| S3, the hardest | **3.36×** |
-| PE150 (2 pairs so far) | **3.4–3.5×** |
+| Geometric mean, all 17 | **3.80×** |
+| Highest (S1) | **7.56×** |
+| Lowest development dataset (SRR1761705) | **2.99×** |
+| Lowest held-out dataset (ERR3280113) | **2.43×** |
+| Datasets at 3× or more | **15 of 17** |
 | *Target* | *3×* |
 
 *gzip output byte-identical to fastp (going further)*
@@ -77,13 +80,26 @@ Figure 2 compares each measured speedup with the 3× target, and Table 1 lists t
 
 | Dataset | Data | fastp | fastp-3x | Speedup |
 | :- | :- | -: | -: | -: |
-| S3 (DRR090730), the hardest | MiSeq genome, paired, up to 301 bases | 15.85 | 4.72 | **3.36×** |
-| PE150 (ERR8052157) | NovaSeq RNA, paired, 150 bases | 124.1–127.0 | 36.4 | **3.4–3.5×** |
-| Twelve more development datasets | seven-pair protocol running now | | | pending |
-| Three held-out datasets | run once, after the final version is frozen | | | pending |
+| S1 (DRR030722) | HiSeq 2500 RNA, single-end, 36 bases | 100.45 | 13.28 | **7.56×** |
+| S7 (DRR336835) | Ion Torrent amplicon, single-end, 25–584 bases | 39.57 | 7.66 | **5.16×** |
+| Amplicon (ERR10020246) | MiSeq 16S amplicon, paired | 7.47 | 1.56 | **4.80×** |
+| S8 (DRR241293) | MiSeq amplicon, paired, 297–301 bases | 40.16 | 10.16 | **3.95×** |
+| PE150 (ERR8052157) | NovaSeq RNA, paired, 150 bases | 117.84 | 30.59 | **3.85×** |
+| S6 (DRR066491) | HiSeq 2500 genome, paired, 250 bases | 46.50 | 12.18 | **3.82×** |
+| ERR10000866 | NextSeq 500 fish genome, paired, 150 bases | 108.68 | 30.18 | **3.60×** |
+| S2 (DRR354678) | DNBSEQ-G400 genome, paired, 200 bases | 18.44 | 5.21 | **3.54×** |
+| S5 (ERR10019298) | NextSeq 2000 amplicon, paired, 45–100 bases | 35.08 | 10.14 | **3.46×** |
+| S4 (DRR540229) | NovaSeq X RNA, paired, 101 bases | 93.23 | 27.39 | **3.40×** |
+| S3 (DRR090730) | MiSeq genome, paired, up to 301 bases | 15.85 | 4.72 | **3.36×** |
+| DRR013828 | HiSeq 2000 silkworm RNA, paired, 101 bases | 76.21 | 23.38 | **3.26×** |
+| ERR10015301 | HiSeq 2500 human RNA, paired, 75 bases | 51.75 | 16.37 | **3.16×** |
+| SRR1761705 | HiSeq 2500 gut metagenome, paired, variable length | 69.76 | 23.31 | **2.99×** |
+| *Held out:* DRR053214 | MiSeq marine metagenome, paired, variable length | 3.13 | 0.68 | **4.59×** |
+| *Held out:* DRR002017 | Genome Analyzer IIx *E. coli* genome, paired, 100 bases | 9.82 | 2.56 | **3.84×** |
+| *Held out:* ERR3280113 | NextSeq 550 rabbit RNA, paired, variable length | 24.96 | 10.29 | **2.43×** |
 | *Target* | | | | *3×* |
 
-S3 comes from the full seven-pair protocol and PE150 so far from two pairs. Every remaining dataset is running under the same protocol, and every result will be reported, including any below 3×. As a cross-check, native macOS CPU-time speedups were 4.50× on S3 and 5.2× on PE150.
+Every output file and report matched the original on every run. Two datasets came in under 3×. SRR1761705 reached 2.99×; its CPU-time speedup was 3.27×, and in the one-core setup fastp-3x waited about 2 seconds per run for file writes. ERR3280113, one of the held-out datasets, reached 2.43×, with a CPU-time speedup of 2.55×, so on that dataset fastp-3x saves less work rather than losing time to noise. Its cause hasn't been investigated; because the dataset was held out, nothing was tuned for it. As a cross-check, native macOS runs with `-w 1` were 3.9× or more by wall clock and 3.2× or more by CPU time on every dataset.
 
 ### 4.1 What the speedup is made of
 
@@ -96,7 +112,7 @@ Figure 3 splits an S3 run into two parts. One part is the operating system movin
 | fastp 1.3.7 | about 14 s | about 2 s | **15.9 s** |
 | fastp-3x | 2.3 s | about 2.4 s | **4.7 s** |
 
-In everyday terms, a cleaning job that takes an hour with the original takes about 18 minutes with fastp-3x, and the result is the same file.
+In everyday terms, at the typical speedup a cleaning job that takes an hour with the original takes about 16 minutes with fastp-3x, and the result is the same file.
 
 ### 4.2 Compressed output
 
@@ -106,20 +122,21 @@ When the compressed (gzip) output also had to match fastp's byte for byte, S1 re
 
 Many labs store their reads compressed with gzip, so it is natural to ask for 3× on *compressed* output too. If the compressed bytes themselves must match fastp's, the problem gets much harder. gzip shrinks a file by replacing repeated text with short notes like "copy 12 letters from 300 letters back" [4]. The same file can be compressed with many different sets of notes, and all of them unpack to the same reads. So to produce fastp's exact bytes, fastp-3x's compressor has to pick the same note fastp would at every single position. fastp's compressor, libdeflate at level 4 [3], decides by checking up to 16 earlier spots filed under the same four-letter key, keeping the longest match and breaking ties in favor of the most recent. fastp-3x's compressor makes each of those decisions faster, but it cannot skip any of them.
 
-S3 is the hardest because its reads are long, so most of its time goes to compression rather than to per-read work. Once everything else was fast, compression took about 80% of fastp-3x's time. Amdahl's law [5] says the part you can't speed up limits the whole: if compression can only go so fast, so can the program. About twenty complete alternative compressor designs were built and timed, including ones that use NEON to check several candidates at once. All produced identical output, but none reached 3× on every real dataset.
+S3 is the hardest for compressed output because its reads are long, so most of its time goes to compression rather than to per-read work. Once everything else was fast, compression took about 80% of fastp-3x's time. Amdahl's law [5] says the part you can't speed up limits the whole: if compression can only go so fast, so can the program. About twenty complete alternative compressor designs were built and timed, including ones that use NEON to check several candidates at once. All produced identical output, but none reached 3× on every real dataset.
 
 A cost model of the best design, built from measured timings of each step, predicts about 2.85× on S3 even if keeping its lookup table up to date cost nothing. That doesn't prove 3× is impossible, but nothing tried came close. Going further would likely take relaxing one of the constraints: a different compression format, a different compression level, compressed output that unpacks to the same reads without matching byte for byte, or different hardware.
 
 ## 6. Limitations
 
-- The remaining development datasets and the three held-out datasets were still being measured when this was written, and an independent audit of the final numbers is pending.
+- Two of the 17 datasets came in under 3×: SRR1761705 at 2.99× and the held-out ERR3280113 at 2.43×.
+- All speedups were measured with uncompressed input and output, as the goal specifies. Workflows that read or write `.gz` files spend more of their time on compression, so their speedup will be lower.
 - All timings come from one Apple Silicon Mac (M2 Pro), so other machines may see different speedups, although the output would be the same.
 - Byte-identical output was verified with fastp's default processing and `-w 1`. fastp-3x accepts every fastp option, but other options and thread counts haven't been tested exhaustively.
 - The fast paths use ARM NEON instructions. Intel/AMD (x86-64) builds are untested.
 
 ## 7. Conclusion
 
-On one Apple Silicon core, fastp-3x is at least 3.36× faster than fastp v1.3.7 on uncompressed FASTQ on every dataset measured so far, and its output and reports are identical. That meets the 3× goal. With identical compressed output it reaches 3× on one dataset, and for the hardest one the measurements show why it stops near 2×.
+On one Apple Silicon core, fastp-3x is 3.80× faster than fastp v1.3.7 on uncompressed FASTQ (geometric mean over 17 real datasets), at 3× or more on 15 of them, and its output and reports are identical on every one. With identical compressed output it reaches 3× on one dataset, and for the hardest one the measurements show why it stops near 2×.
 
 ## References
 
