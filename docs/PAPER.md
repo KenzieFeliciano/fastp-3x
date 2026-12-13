@@ -21,19 +21,13 @@ A single run of a modern DNA sequencer produces hundreds of millions of short DN
 
 Reads are stored in FASTQ files. Each read takes four lines of text: a name, the DNA letters (A, C, G and T), a separator line, and a quality score for every letter. fastp goes through the file one read at a time and writes a cleaned copy, along with a report of statistics about the data.
 
-At the start of the semester, Professor Zhang set my target, then we clarified some rules on Piazza:
-
-> *“I have set the performance improvement target at 3x for uncompressed fastq.”* — October 1 email
->
-> *“Your compressed output should also be identical to one outputted by fastp because it is a standard format and many downstream applications use that compressed file directly.”* — Piazza @155, November 10
->
-> *“I could test on Apple, and I will use a single thread.”* Asked whether that meant the whole program: *“Entire program uses only one CPU core.”* — Piazza @197, November 25
+At the start of the semester, Professor Zhang set the target at 3× for uncompressed FASTQ. Over the following weeks we clarified the rest of the rules in the course forum. The compressed output should also be identical to fastp's, since gzip is a standard format that many downstream tools read directly. And the test would run on an Apple computer with a single thread, with the entire program limited to one CPU core.
 
 Together, these became the project's goal:
 
 > **Make fastp at least 3× faster on uncompressed FASTQ, using only one CPU core, with every output file and report byte-for-byte identical to fastp v1.3.7.**
 
-For context, the October 1 email also included an AI estimate that called 2.5× (uncompressed) and 1.7× (compressed) an "excellent outcome." Professor Zhang's 3× target is above that estimate. The rest of this paper covers how I worked (Methods), what I measured (Results), and what it means, including why matching fastp's compressed output turned out to be much harder (Discussion).
+For context, the assignment also included an AI estimate that would have counted 2.5× (uncompressed) and 1.7× (compressed) as an excellent result. Professor Zhang's 3× target is above that estimate. The rest of this paper covers how I worked (Methods), what I measured (Results), and what it means, including why matching fastp's compressed output turned out to be much harder (Discussion).
 
 ## 2. Methods
 
@@ -77,7 +71,7 @@ fastp does the same handful of steps for every read (Figure 1). The S3 dataset, 
 
 Figure 2 compares each measured speedup with the 3× target and with the AI estimate, and Table 2 lists the times behind the uncompressed results. These results are preliminary: the remaining development datasets are still running, and the three held-out datasets run after the final version is locked.
 
-**Figure 2.** Speedup over fastp v1.3.7 on one CPU core, compared with the 3× target and the AI estimate of an "excellent outcome" from the October 1 email.
+**Figure 2.** Speedup over fastp v1.3.7 on one CPU core, compared with the 3× target and the AI estimate of an excellent result included with the assignment.
 
 *Uncompressed FASTQ in and out (the goal)*
 
@@ -107,7 +101,7 @@ Figure 2 compares each measured speedup with the 3× target and with the AI esti
 | Twelve more development datasets | seven-pair protocol running now | | | pending |
 | Three held-out datasets | run once, after the final version is frozen | | | pending |
 | *Goal* | | | | *3×* |
-| *AI estimate's "excellent outcome"* | | | | *2.5×* |
+| *AI estimate of an excellent result* | | | | *2.5×* |
 
 S3 comes from the full seven-pair protocol and PE150 so far from two pairs. Every remaining dataset is running under the same protocol, and every result will be reported, including any below 3×. As a cross-check, native macOS CPU-time speedups were 4.50× on S3 and 5.2× on PE150.
 
@@ -138,7 +132,7 @@ Out of interest, and because many labs store their reads compressed with gzip, I
 
 S3 is the hardest because its reads are long, so most of its time goes to compression rather than to per-read work. Once everything else was fast, compression took about 80% of my program's time. Amdahl's law [5] says the part you can't speed up limits the whole: if compression can only go so fast, so can the program (though I'd like to think that more AI-driven research like this will find ways to speed up that part too). In December, we built and timed about twenty complete alternative compressor designs, including ones that use NEON to check several candidates at once. All produced identical output, but none reached 3× on every real dataset.
 
-A cost model of the best design, built from measured timings of each step, predicts about 2.85× on S3 even if keeping its lookup table up to date cost nothing. That doesn't prove 3× is impossible, but nothing we found came close. It also matches the October 1 estimate, which said going further "likely requires changing compression format, compression level, output guarantees, or supported hardware." Professor Zhang's rules rule out all four since the output has to be gzip, it has to match fastp's level-4 output byte for byte, and it has to run on one Apple Silicon core.
+A cost model of the best design, built from measured timings of each step, predicts about 2.85× on S3 even if keeping its lookup table up to date cost nothing. That doesn't prove 3× is impossible, but nothing we found came close. It also matches the AI estimate included with the assignment, which said that going further would likely take a change to the compression format, the compression level, the output guarantee or the supported hardware. Professor Zhang's rules rule out all four since the output has to be gzip, it has to match fastp's level-4 output byte for byte, and it has to run on one Apple Silicon core.
 
 ### 4.2 How the approach changed throughout the semester
 
