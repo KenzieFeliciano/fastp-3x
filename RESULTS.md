@@ -45,4 +45,4 @@ The lowest matched wall-clock ratio was 3.046×. The independent auditor certifi
 
 ### The other datasets
 
-PE150 measured about 2.4×, S2 and S7 about 2×, and S3 1.9×. On S3, compression is about 80% of F27's running time, and by Amdahl's law that share caps the overall speedup. About twenty alternative exact-output compressor designs were built and timed. All produced identical output, but a cost model of the best one projects only about 2.85× on S3, even if maintaining its index were free. The paper ([docs/PAPER.md](docs/PAPER.md), Section 4.1) has the details. [Earlier S3 diagnostic data](evidence/s3-diagnostic.json)
+PE150 measured about 2.4×, S2 and S7 about 2×, and S3 1.9×. On S3, compression is about 80% of F27's running time, and by Amdahl's law that share caps the overall speedup. About twenty alternative exact-output compressor designs were built and timed. All produced identical output, but a cost model of the best one projects only about 2.85× on S3, even if maintaining its index were free. The paper ([docs/PAPER.md](docs/PAPER.md), Section 5) has the details. [Earlier S3 diagnostic data](evidence/s3-diagnostic.json)

@@ -54,7 +54,7 @@ Uncompressed FASTQ in and out, `-w 1`. Both programs run in an ARM64 Linux conta
 
 In everyday terms, on the hardest dataset so far a job that took an hour takes about 18 minutes, with the same result files. Raw timings, the measurement protocol and the gzip results are in [RESULTS.md](RESULTS.md).
 
-**Gzip output.** When the *compressed* bytes must also match fastp's, the speedup is 3.08× on S1 and about 2× on the hardest dataset. Matching fastp's exact compressed bytes means repeating every choice its compressor makes; [the paper](docs/PAPER.md) explains why that limits the gain.
+**Gzip output.** When the *compressed* bytes must also match fastp's, the speedup is 3.08× on S1 and about 2× on the hardest dataset. Matching fastp's exact compressed bytes means repeating every choice its compressor makes; [the write-up](docs/PAPER.md) explains why that limits the gain.
 
 ## Verify it yourself
 
