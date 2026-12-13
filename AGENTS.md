@@ -12,7 +12,9 @@ being checked:
 - **Speed:** at least 3× faster than unchanged fastp v1.3.7, end to end, on **uncompressed** FASTQ input and
   output, with `-w 1` (one worker thread), on Apple Silicon.
 - **Correctness:** every output file is byte-identical to unchanged fastp's, and every report value matches.
-  Only the HTML report's timestamp and command line may differ.
+  Only the HTML report's timestamp and command line may differ. This was verified with default processing
+  and `-w 1`; other options and thread counts are outside the claim (with several threads, unmodified fastp's
+  own duplication rate varies between runs).
 
 Faster gzip output (`-z 4`) is also byte-identical, but it is a secondary result and below 3× on most
 datasets. Don't present gzip results as the main claim.

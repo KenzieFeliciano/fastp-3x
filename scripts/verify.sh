@@ -38,9 +38,12 @@ for f in $inputs; do
 done
 
 say() { print -r -- "==> $*"; }
+# FASTP_* variables are development switches; make sure none leak into the builds or the timed runs.
+for v in ${(k)parameters[(I)FASTP_*]}; do unset $v; done
 
 # 1. Prerequisites -----------------------------------------------------------------------------------
 [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || say "warning: built and measured on Apple Silicon macOS; this machine is $(uname -sm)"
+command -v brew >/dev/null || { print -u2 "Homebrew is required: see https://brew.sh"; exit 3; }
 missing=()
 for p in pkgconf isa-l highway; do brew list --versions $p >/dev/null 2>&1 || missing+=($p); done
 if (( ${#missing} )); then

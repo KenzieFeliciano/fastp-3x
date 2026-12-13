@@ -5,7 +5,7 @@
 
 **[fastp](https://github.com/OpenGene/fastp) 1.3.7, more than 3× faster on one Apple Silicon core, with byte-for-byte identical output.**
 
-fastp cleans sequencing reads before analysis: it trims adapters, filters low-quality reads and writes a quality report. fastp-3x is a drop-in replacement for fastp 1.3.7. It takes the same options and writes the same output files and reports, down to the last byte. Only the running time changes.
+fastp cleans sequencing reads before analysis: it trims adapters, filters low-quality reads and writes a quality report. fastp-3x is a drop-in replacement for fastp 1.3.7. It takes the same options and writes the same output files and reports, down to the last byte. Only the running time changes. Byte-identical output has been verified with fastp's default processing and `-w 1`; see [Compatibility](#compatibility).
 
 > **Status: release candidate.** The numbers below are development measurements. The last development datasets, three held-out datasets and an independent audit are still in progress, and every result will be reported, including any below 3×.
 
@@ -88,7 +88,9 @@ Every shortcut skips only work whose answer is already known; when it isn't sure
 | :- | :- |
 | **Tested on** | Apple Silicon Macs (macOS) and ARM64 Linux (in a container on the same Mac) |
 | **Other platforms** | Intel/AMD (x86-64) is not supported yet. The code has fallbacks, but they are untested and the fast paths are ARM-specific. |
-| **Options** | All fastp 1.3.7 options. The speedup was measured with default processing and `-w 1`. |
+| **Options** | Accepts every fastp 1.3.7 option. Speed and byte-identical output were verified with default processing (adapter trimming, quality filtering, duplication analysis) and `-w 1`. Where a fast path doesn't apply, fastp's original code runs, but other options haven't been tested exhaustively. |
+| **Threads** | `-w 1` is the verified setting. More threads work, but byte-identical reports can't be checked there: unmodified fastp's own duplication rate varies slightly from run to run with several threads. |
+| **Environment** | Variables starting with `FASTP_` are development switches (turning off single optimizations, diagnostics, test hooks). They aren't a supported interface; leave them unset. `verify.sh` and `check.py` clear them. |
 | **Upstream** | Based on fastp 1.3.7. Homebrew and Bioconda now ship fastp 1.4.0, so compare against 1.3.7. |
 
 ## Building from source
