@@ -35,13 +35,26 @@ def normalized_html(path, command):
     return start + footer + "COMMAND</p>" + tail
 
 
-def run(binary, inputs, directory):
+def plain_evidence(path):
+    lines = 0
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(4 << 20), b""):
+            lines += block.count(b"\n")
+    if lines % 4:
+        raise ValueError(f"FASTQ output line count is not divisible by four: {path}")
+    return {"bytes": path.stat().st_size, "records": lines // 4}
+
+
+def run(binary, inputs, directory, gzip_output):
     directory.mkdir()
-    names = ["read1.fastq.gz"]
-    command = [str(binary), "-i", str(inputs[0]), "-o", names[0], "-w", "1", "-z", "4",
-               "-j", "report.json", "-h", "report.html"]
+    suffix = ".fastq.gz" if gzip_output else ".fastq"
+    names = ["read1" + suffix]
+    command = [str(binary), "-i", str(inputs[0]), "-o", names[0], "-w", "1"]
+    if gzip_output:
+        command.extend(["-z", "4"])
+    command.extend(["-j", "report.json", "-h", "report.html"])
     if len(inputs) == 2:
-        names.append("read2.fastq.gz")
+        names.append("read2" + suffix)
         command.extend(["-I", str(inputs[1]), "-O", names[1]])
     (directory / "argv.json").write_text(json.dumps(command, indent=2) + "\n")
     env = {key: value for key, value in os.environ.items() if not key.startswith("FASTP_")}
@@ -52,7 +65,8 @@ def run(binary, inputs, directory):
     outputs = {}
     for name in names:
         path = directory / name
-        outputs[name] = {**gzip_evidence(path), "sha256": digest(path)}
+        evidence = gzip_evidence(path) if gzip_output else plain_evidence(path)
+        outputs[name] = {**evidence, "sha256": digest(path)}
     return dict(binary_sha256=digest(binary), outputs=outputs, duplication=duplication,
                 html_sha256=hashlib.sha256(html.encode()).hexdigest()), values, html
 
@@ -64,6 +78,8 @@ def main():
     parser.add_argument("--r1", type=Path, required=True, help="Input FASTQ or FASTQ.gz")
     parser.add_argument("--r2", type=Path, help="Second input for paired-end reads")
     parser.add_argument("--out", type=Path, required=True, help="New directory for reports and comparison results")
+    parser.add_argument("--gzip", action="store_true",
+                        help="Write gzip output (-z 4) instead of plain FASTQ, and compare the compressed bytes")
     args = parser.parse_args()
     inputs = [p.resolve(strict=True) for p in (args.r1, args.r2) if p is not None]
     stock, candidate = (p.resolve(strict=True) for p in (args.stock, args.candidate))
@@ -71,9 +87,9 @@ def main():
         parser.error("Use separate stock and candidate executables")
     args.out.mkdir()
     try:
-        baseline, stock_json, stock_html = run(stock, inputs, args.out / "stock")
-        current, candidate_json, candidate_html = run(candidate, inputs, args.out / "candidate")
-        checks = dict(gzip_and_fastq=baseline["outputs"] == current["outputs"],
+        baseline, stock_json, stock_html = run(stock, inputs, args.out / "stock", args.gzip)
+        current, candidate_json, candidate_html = run(candidate, inputs, args.out / "candidate", args.gzip)
+        checks = dict(output_files=baseline["outputs"] == current["outputs"],
                       json=stock_json == candidate_json,
                       duplication=baseline["duplication"] == current["duplication"],
                       html=stock_html == candidate_html)
