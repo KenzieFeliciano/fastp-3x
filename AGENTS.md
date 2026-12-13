@@ -27,7 +27,8 @@ zsh scripts/verify.sh reads.fastq                       # single-end
 It checks the Homebrew prerequisites, builds both programs (this repository and unchanged v1.3.7 from
 commit `8a2397b`, which is upstream's `v1.3.7` tag), compares every output file and report value with
 `submission/check.py`, then times alternating stock/new runs and prints the median speedup. Results go to
-`.verify/run-*/summary.json`. Useful options: `--runs N` (default 3 pairs) and `--gzip`.
+`.verify/run-*/summary.json`. Useful options: `--runs N` (default 3 pairs), `--gzip`, and `--candidate PATH` to check an
+already-installed copy, such as Homebrew's `fastp-3x` (`--candidate "$(which fastp-3x)"`).
 
 If prerequisites are missing it prints the `brew install` command to run. The builds take a few minutes
 the first time and are reused after that.

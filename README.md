@@ -25,13 +25,23 @@ Details, raw timings and the gzip results are in [RESULTS.md](RESULTS.md). The w
 
 **Going further: gzip output.** When the *compressed* output must also be byte-identical to fastp's, the speedup is 3.08× on S1 and about 2× on the hardest dataset. The paper explains why: matching fastp's exact compressed bytes means repeating every choice its compressor makes.
 
+## Install
+
+On an Apple Silicon Mac with [Homebrew](https://brew.sh), one command:
+
+```sh
+brew install KenzieFeliciano/fastp-3x/fastp-3x
+```
+
+The command is `fastp-3x`, so it can sit next to Homebrew's own `fastp`. It takes the same options as fastp 1.3.7. The first install builds it from source, which takes a few minutes. To build it yourself instead, see [Build](#build).
+
 ## Verify it in one command
 
 ```sh
 zsh scripts/verify.sh reads_R1.fastq reads_R2.fastq
 ```
 
-This builds both this version and unchanged fastp v1.3.7, checks that every output file and report value is identical, then times alternating runs with `-w 1` and prints the median speedup and your machine. It takes a few minutes the first time.
+This builds both this version and unchanged fastp v1.3.7, checks that every output file and report value is identical, then times alternating runs with `-w 1` and prints the median speedup and your machine. It takes a few minutes the first time. To check a Homebrew-installed copy, add `--candidate "$(which fastp-3x)"`.
 
 **Using an AI assistant?** [VERIFY_WITH_AI.md](VERIFY_WITH_AI.md) has prompts to paste into Claude Code, Codex or similar, including one that downloads a public test dataset and runs the whole check. [AGENTS.md](AGENTS.md) gives the assistant the details.
 

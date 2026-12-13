@@ -4,6 +4,7 @@
 #   zsh scripts/verify.sh reads_R1.fastq [reads_R2.fastq]
 #   zsh scripts/verify.sh --runs 5 reads_R1.fastq reads_R2.fastq
 #   zsh scripts/verify.sh --gzip reads_R1.fastq reads_R2.fastq     # gzip output (-z 4) instead
+#   zsh scripts/verify.sh --candidate "$(which fastp-3x)" reads.fastq   # check a Homebrew-installed copy
 #
 # It builds both programs if needed, compares every output file and report value (submission/check.py),
 # then times alternating stock/new runs with -w 1 and prints the median speedup. Each timed run's
@@ -13,17 +14,18 @@ REPO=${0:A:h:h}
 cd "$REPO"
 STOCK_COMMIT=8a2397b6628ae14127efdb7566f67fc05f9aea56   # upstream OpenGene/fastp tag v1.3.7
 
-runs=3; gzip=0; inputs=()
+runs=3; gzip=0; inputs=(); CAND=
 while (( $# )); do
   case $1 in
     --runs) runs=$2; shift 2 ;;
     --gzip) gzip=1; shift ;;
-    -h|--help) sed -n 2,10p "$0"; exit 0 ;;
+    --candidate) CAND=${2:A}; shift 2 ;;
+    -h|--help) sed -n 2,11p "$0"; exit 0 ;;
     -*) print -u2 "unknown option: $1"; exit 2 ;;
     *) inputs+=("${1:A}"); shift ;;
   esac
 done
-(( ${#inputs} == 1 || ${#inputs} == 2 )) || { print -u2 "usage: zsh scripts/verify.sh [--runs N] [--gzip] R1.fastq [R2.fastq]"; exit 2; }
+(( ${#inputs} == 1 || ${#inputs} == 2 )) || { print -u2 "usage: zsh scripts/verify.sh [--runs N] [--gzip] [--candidate PATH] R1.fastq [R2.fastq]"; exit 2; }
 (( runs >= 1 )) || { print -u2 "--runs must be at least 1"; exit 2; }
 for f in $inputs; do
   [[ -f $f ]] || { print -u2 "input not found: $f"; exit 2; }
@@ -48,7 +50,9 @@ fi
 mkdir -p .verify
 
 # 2. Build fastp-3x (this repository) ---------------------------------------------------------------
-if [[ ! -x ./fastp ]]; then
+if [[ -n $CAND ]]; then
+  [[ -x $CAND ]] || { print -u2 "candidate not found: $CAND"; exit 2; }
+elif [[ ! -x ./fastp ]]; then
   say "building fastp-3x (a few minutes)"
   zsh scripts/build-3x.sh -j1 INCLUDE_DIRS=vendor/libdeflate > .verify/build-3x.log 2>&1 || { tail -30 .verify/build-3x.log; exit 4; }
 fi
@@ -69,13 +73,14 @@ if [[ ! -x $STOCK/fastp ]]; then
 fi
 [[ $(git -C $STOCK rev-parse HEAD) == $STOCK_COMMIT ]] || { print -u2 "$STOCK is not at $STOCK_COMMIT; delete .verify/stock and rerun"; exit 4; }
 
-say "fastp-3x: $(./fastp --version 2>&1)  sha256 $(shasum -a 256 fastp | cut -c1-12)  commit $(git rev-parse --short HEAD 2>/dev/null || print unknown)"
+[[ -n $CAND ]] || CAND=$REPO/fastp
+say "fastp-3x: $($CAND --version 2>&1)  sha256 $(shasum -a 256 $CAND | cut -c1-12)  $CAND"
 say "stock:    $($STOCK/fastp --version 2>&1)  sha256 $(shasum -a 256 $STOCK/fastp | cut -c1-12)  commit ${STOCK_COMMIT[1,7]}"
 
 # 4. Correctness: every output file and report value --------------------------------------------------
 OUT=.verify/run-$(date +%Y%m%d-%H%M%S)
 mkdir -p $OUT/timing
-args=(--stock $STOCK/fastp --candidate ./fastp --r1 ${inputs[1]} --out $OUT/comparison)
+args=(--stock $STOCK/fastp --candidate $CAND --r1 ${inputs[1]} --out $OUT/comparison)
 (( ${#inputs} == 2 )) && args+=(--r2 ${inputs[2]})
 (( gzip )) && args+=(--gzip)
 say "comparing every output file and report value"
@@ -90,7 +95,7 @@ timed_ok=1
 for i in {1..$runs}; do
   if (( i % 2 )); then order=(stock new); else order=(new stock); fi
   for arm in $order; do
-    bin=./fastp; [[ $arm == stock ]] && bin=$STOCK/fastp
+    bin=$CAND; [[ $arm == stock ]] && bin=$STOCK/fastp
     d=$OUT/timing/$i-$arm; mkdir -p $d
     cmd=($bin -i ${inputs[1]} -o $d/out1.$ext -w 1 -j $d/report.json -h $d/report.html)
     (( ${#inputs} == 2 )) && cmd+=(-I ${inputs[2]} -O $d/out2.$ext)
