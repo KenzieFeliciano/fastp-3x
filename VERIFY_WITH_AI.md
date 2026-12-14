@@ -3,7 +3,7 @@
 If you use an AI coding assistant that can run commands on your Mac (Claude Code, Codex or similar), paste
 one of these prompts into it. The repository's [AGENTS.md](AGENTS.md) gives the assistant the details: how
 to build, which data to use, and how to report results honestly. To do it by hand instead, see
-[Check it yourself](README.md#comparing-step-by-step).
+[Comparing step by step](README.md#comparing-step-by-step).
 
 Everything runs locally. The first run builds both programs, which takes a few minutes. You need about
 10 GB of free disk space for the S3 test.

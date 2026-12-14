@@ -9,7 +9,7 @@ c++ -std=c++11 -O2 -I src -I $B -include climits -include vector -include algori
 c++ -std=c++11 -O2 -I src -I $B tests/seedtest.cpp -o $B/seedtest
 awk '/^static int firstOneGapMatch\(/{f=1} /^AdapterTrimmer::AdapterTrimmer/{f=0} f' src/adaptertrimmer.cpp > $B/fogm2.inc
 awk '/^static bool adapterMatchPos\(/{f=1} f{print} f&&/^}/{exit}' src/adaptertrimmer.cpp >> $B/fogm2.inc
-c++ -std=c++17 -O2 -I . -I src -I $B -I /opt/homebrew/include -DFOGM2='"fogm2.inc"' tests/adaptertest2.cpp src/matcher.cpp src/simd.cpp \
+c++ -std=c++17 -O2 -w -I . -I src -I $B -I /opt/homebrew/include -DFOGM2='"fogm2.inc"' tests/adaptertest2.cpp src/matcher.cpp src/simd.cpp \
     -L /opt/homebrew/lib -lhwy -o $B/adaptertest2
 c++ -std=c++11 -O2 -pthread -I src tests/d3unit.cpp src/duplicate.cpp -o $B/d3unit
 echo "== adapter one-gap search vs stock matcher";   $B/adaptertest 1000000

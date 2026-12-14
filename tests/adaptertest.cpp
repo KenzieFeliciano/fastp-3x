@@ -17,6 +17,7 @@ static int stockIns(const char* r, const char* a, int rlen, int alen, int matchR
 static int stockDel(const char* r, const char* a, int rlen, int alen, int matchReq) {
     for (int pos = 0; pos < rlen - matchReq; pos++) {
         int c = min(rlen - pos, alen - 1);
+        if (c < 1) continue;   // alen == 1: stock would index accMismatchFromRight[-1] (undefined); nothing can match
         if (Matcher::matchWithOneInsertion(a, r, c, c / 8 - 1)) return pos;
     }
     return -1;

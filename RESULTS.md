@@ -2,7 +2,7 @@
 
 All comparisons are against unchanged fastp v1.3.7 (`8a2397b6628ae14127efdb7566f67fc05f9aea56`), on Apple Silicon. Both programs run with `-w 1`.
 
-> **Release candidate F27 (`b601766`).** All 14 development datasets and 3 held-out datasets measured. The held-out datasets were chosen before development, kept out of all tuning, and run once after the release was frozen. Every result is reported as measured. An independent review recomputed every median and ratio from the raw run records.
+> **Release candidate F27 (`b601766`).** All 14 development datasets and 3 held-out datasets measured. The held-out datasets were chosen before development, kept out of all tuning, and run once after the release was frozen. Every result is reported as measured. An independent review recomputed every median and ratio from the raw run records, which are in [evidence/results-17-runs.csv](evidence/results-17-runs.csv) (all 748 runs) and [evidence/results-17-summary.csv](evidence/results-17-summary.csv) (medians and ratios per dataset and platform).
 
 ## How each dataset is measured
 
@@ -39,7 +39,7 @@ Speedup is the stock median divided by the F27 median.
 
 **Below 3×.**
 - **SRR1761705, 2.99×.** Its CPU-time speedup is 3.27×. In the one-core container fastp-3x waits about 2 s per run for file writes, which stock does not, and two of its seven runs were unusually slow.
-- **ERR3280113, 2.43× (held out).** Its CPU-time speedup is also low, 2.55×, so on this dataset fastp-3x saves less work; it is not timing noise. Even fastp-3x's fastest run was slower than a third of stock's slowest. The cause has not been investigated, and because the dataset is held out, the release was not tuned for it.
+- **ERR3280113, 2.43× (held out).** Its CPU-time speedup is also low, 2.55×, so on this dataset fastp-3x saves less work; it is not timing noise. No pairing of runs reaches 3×: even fastp-3x's fastest run took more than a third of stock's slowest. The cause has not been investigated, and because the dataset is held out, the release was not tuned for it.
 
 The macOS columns are the cross-check run natively with `-w 1`, without the one-core container. They differ because, outside the container, both programs' reader and writer threads can run on other cores; they don't replace the one-core result.
 

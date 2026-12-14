@@ -26,7 +26,7 @@ Three choices shape this goal. **One core** means the speedup has to come from d
 
 **Truly one core.** fastp's one-thread setting (`-w 1`) still leaves separate threads for reading and writing files, and macOS would spread those across several cores. So both programs ran inside a Linux container that could use only one core of the same Apple Silicon Mac. Runs directly on macOS served as a cross-check.
 
-**Real, varied data.** The test data is public sequencing data: RNA and whole genomes, single and paired reads, several brands of sequencing machine, and reads from 36 to 301 letters long. Three more datasets are held back and run only after the final version is locked, so nothing could inadvertently be tuned to them.
+**Real, varied data.** The test data is public sequencing data: RNA and whole genomes, single and paired reads, several brands of sequencing machine, and reads from under 40 to over 500 letters long. Three more datasets were held back and run only once, after the final version was locked, so nothing could be tuned to them.
 
 **Every run checked.** The two programs took turns, seven times each, swapping who went first so that background activity affected both equally. After every run, each output file's SHA-256 fingerprint and every number in the report were compared with the original's. A single mismatch would throw out the run.
 
